@@ -1,0 +1,211 @@
+/// Reads this Mac's own Messages history, and hands new messages to Apple's Messages to send.
+/// Apple's `sqlite3` opens the file with `-readonly`; nothing here writes to it or uses the network.
+namespace messages
+
+const NEWEST: u64 = 2_000
+
+@derive(std.Json) struct ChatLine { id: i64, guid: str, name: str, is_group: i64, handles: str, stamp: str, unread: u64, mine: i64, text: str, body: str, files: i64, failed: i64, delivered: i64, seen: i64 }
+@derive(std.Json) struct MessageLine { id: i64, mine: i64, who: str, text: str, body: str, files: i64 }
+@derive(std.Json) struct ContactLine { name: str, handle: str }
+
+/// A phone number or email address, and the name saved for it in Contacts.
+struct Contact { handle: str, name: str }
+
+/// Text of message `m`. Newer messages leave `text` empty and keep it inside `attributedBody`.
+const BODY: str = "coalesce(m.text,'') text, case when coalesce(m.text,'')='' and instr(m.attributedBody,x'4E53537472696E67')>0 then hex(substr(m.attributedBody,instr(m.attributedBody,x'4E53537472696E67')+8,16000)) else '' end body, coalesce(m.cache_has_attachments,0) files"
+/// Leaves out reactions and "changed the group name" lines.
+const REAL: str = "m.item_type=0 and coalesce(m.associated_message_type,0)=0"
+const DAY: str = "date(d.at/1000000000+978307200,'unixepoch','localtime')"
+const TIME: str = "d.at/1000000000+978307200,'unixepoch','localtime'"
+
+fn chats_sql() -> str {
+    "select c.ROWID id, c.guid guid, coalesce(c.display_name,'') name, c.style=43 is_group, coalesce((select group_concat(h.id,'|') from chat_handle_join j join handle h on h.ROWID=j.handle_id where j.chat_id=c.ROWID),c.chat_identifier,'') handles, case when $DAY=date('now','localtime') then ltrim(strftime('%I:%M %p',$TIME),'0') when $DAY=date('now','localtime','-1 day') then 'Yesterday' else strftime('%m/%d/%Y',$TIME) end stamp, (select count(*) from chat_message_join j join message u on u.ROWID=j.message_id where j.chat_id=c.ROWID and j.message_date>(strftime('%s','now')-978307200-2592000)*1000000000 and u.is_read=0 and u.is_from_me=0 and u.item_type=0 and coalesce(u.associated_message_type,0)=0) unread, m.is_from_me mine, m.error<>0 failed, coalesce(m.is_delivered,0) delivered, coalesce(m.date_read,0)>0 seen, $BODY from (select chat_id, max(message_date) at from chat_message_join group by chat_id order by at desc limit 200) d join chat c on c.ROWID=d.chat_id join message m on m.ROWID=(select m.ROWID from chat_message_join j join message m on m.ROWID=j.message_id where j.chat_id=c.ROWID and $REAL order by j.message_date desc limit 1) order by d.at desc"
+}
+
+fn messages_sql(chat: i64, after: i64) -> str {
+    "select * from (select m.ROWID id, m.is_from_me mine, coalesce(h.id,'') who, $BODY, j.message_date at from chat_message_join j join message m on m.ROWID=j.message_id left join handle h on h.ROWID=m.handle_id where j.chat_id=$chat and m.ROWID>$after and $REAL order by j.message_date desc limit $NEWEST) order by at"
+}
+
+const CONTACTS_SQL: str = "select trim(case when coalesce(r.ZFIRSTNAME,'')||coalesce(r.ZLASTNAME,'')='' then coalesce(r.ZORGANIZATION,'') else coalesce(r.ZFIRSTNAME,'')||' '||coalesce(r.ZLASTNAME,'') end) name, p.handle handle from (select ZOWNER owner, ZFULLNUMBER handle from ZABCDPHONENUMBER union all select ZOWNER, ZADDRESS from ZABCDEMAILADDRESS) p join ZABCDRECORD r on r.Z_PK=p.owner where p.handle is not null"
+
+enum Answer { Json(str), Denied, Failed }
+
+/// Runs one read-only query. While Messages is closed its file has no `-wal` beside it, and
+/// SQLite then needs to be told that nobody is writing (`immutable=1`).
+fn ask(path: str, sql: str) -> Answer needs { std.sys.Process, std.sys.Fs } {
+    let busy = std.sys.Fs.exists("$path-wal") catch { std.sys.IoError { .. } => true }
+    let cmd = std.sys.command("/usr/bin/sqlite3")
+    let target = if busy { path.clone() } else { "file:$path?immutable=1" }
+    for a in ["-readonly", "-json", "-cmd", ".timeout 1000", move target, sql.clone()] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .Failed }
+    if out.status is .Code { code: 0 } { return .Json(if out.stdout.trim().is_empty() { "[]" } else { out.stdout }) }
+    if out.stderr.contains("authorization denied") { .Denied } else { .Failed }
+}
+
+fn home() -> str needs { std.sys.Env } { std.sys.Env.var("MESSAGES_HOME") ?? std.sys.Env.var("HOME") ?? "" }
+fn library_path() -> str needs { std.sys.Env } { "${home()}/Library/Messages/chat.db" }
+
+fn nibble(c: u8) -> u64 { if c >= 65 { c.to_u64() - 55 } else { c.to_u64() - 48 } }
+
+/// The message text inside `attributedBody`: the bytes after its first `NSString`, as hex.
+/// They are a short header ending in `+`, a length (1, 2 or 4 bytes), then UTF-8 text.
+fn body_text(hex: str) -> str {
+    let bytes: Vec<u8> = [(nibble(hex.byte(i * 2)) * 16 + nibble(hex.byte(i * 2 + 1))).to_u8() for i in 0..hex.len / 2]
+    let at: u64 = 0
+    while at < bytes.len() && at < 12 && bytes[at] != 43 { at += 1 }
+    if at + 1 >= bytes.len() || bytes[at] != 43 { return "" }
+    let wide: u64 = match bytes[at + 1] { 0x81 => 2, 0x82 => 4, _ => 0 }
+    let start = at + 2 + wide
+    if start > bytes.len() { return "" }
+    let len: u64 = if wide == 0 { bytes[at + 1].to_u64() } else { 0 }
+    for k in 0..wide { len += bytes[at + 2 + k].to_u64() << (8 * k) }
+    let end = std.num.min<u64>(start + len, bytes.len())
+    // The query cuts very long messages, maybe mid-character: drop up to three bytes to fix that.
+    for cut in 0..4u64 {
+        if start + cut > end { break }
+        let text = std.bytes.to_str(bytes.view_of()[start..end - cut]) catch { std.Malformed { .. } => continue }
+        return text
+    }
+    ""
+}
+
+fn readable(text: str, body: str, files: i64) -> str {
+    let raw = if text.is_empty() { body_text(body) } else { text.clone() }
+    // Messages marks where a photo or file sits with this invisible character.
+    let shown = raw.replace("\u{FFFC}", "").trim().clone()
+    if !shown.is_empty() { shown } else if files != 0 { "📎 Photo or file" } else { "Unsupported message" }
+}
+
+/// Emails in lower case; phone numbers as their last ten digits, however they were typed.
+fn plain_handle(h: str) -> str {
+    if h.contains("@") { return lower(h) }
+    let digits = ""
+    for c in h.chars() { if c >= 48 && c <= 57 { digits.push_char(c) } }
+    if digits.len > 10 { digits[digits.len - 10..digits.len].clone() } else if digits.is_empty() { h.clone() } else { digits }
+}
+
+fn read_contacts() -> Vec<Contact> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let book = "${home()}/Library/Application Support/AddressBook"
+    let files: Vec<str> = ["$book/AddressBook-v22.abcddb"]
+    let sources = std.sys.Fs.list("$book/Sources") catch { std.sys.IoError { .. } => [] }
+    for s in sources { files.push("$book/Sources/${s.name}/AddressBook-v22.abcddb") }
+    let out: Vec<Contact> = []
+    for f in files {
+        if ask(f, CONTACTS_SQL) is .Json(json) {
+            let lines = std.json.decode<Vec<ContactLine>>(json) catch { std.json.Bad { .. } => [] }
+            for l in lines { if !l.name.is_empty() { out.push(Contact { handle: plain_handle(l.handle), name: l.name.clone() }) } }
+        }
+    }
+    out
+}
+
+const COLORS: [u32; 7] = [0x9B1B1E, 0x5E1224, 0x7C3A2D, 0x40101C, 0xA63A3A, 0x6D2932, 0x3A3032]
+
+fn initials(name: str) -> str {
+    let out = ""
+    for word in name.split_whitespace() {
+        for c in word.chars() {
+            if out.len < 2 && std.text.upper_char(c) != std.text.lower_char(c) { out.push_char(std.text.upper_char(c)) }
+            break
+        }
+    }
+    out
+}
+
+/// The person behind a phone number or email, added the first time they're seen.
+fn App.person(mut s: App, handle: str) -> u64 {
+    for i in 0..s.people.len() { if s.people[i].handle == handle { return i } }
+    let plain = plain_handle(handle)
+    let name = handle.clone()
+    for c in s.contacts { if c.handle == plain { name = c.name.clone(); break } }
+    s.people.push(Person { initials: initials(name), name, color: COLORS[s.people.len() % 7], handle: handle.clone() })
+    s.people.len() - 1
+}
+
+/// Refreshes the chat list, keeping the open chat open. When Messages can't be read, the chats
+/// stay as they are and the result says why.
+fn App.read_chats(mut s: App) -> Source needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let json = match ask(library_path(), chats_sql()) {
+        .Json(j) => j.clone()
+        .Denied => return .Refused
+        .Failed => return .Unreadable
+    }
+    let lines = std.json.decode<Vec<ChatLine>>(json) catch { std.json.Bad { .. } => return .Unreadable }
+    let open_id = if s.source == .Mine && s.open < s.chats.len() { s.chats[s.open].id } else { 0 - 1 }
+    let old = move s.chats
+    s.chats = []
+    s.open = 0
+    for l in lines {
+        let handles = l.handles.split("|")
+        let person = s.person(handles[0])
+        let title = l.name.clone()
+        if title.is_empty() {
+            for i in 0..std.num.min<u64>(handles.len(), 4) {
+                if i > 0 { title.push(", ") }
+                let who = s.person(handles[i])
+                title.push(s.people[who].name)
+            }
+        }
+        let chat = new_chat(title, person, l.stamp, l.unread, l.is_group != 0, [])
+        for i in 0..old.len() {
+            if old[i].id == l.id {
+                chat = old.swap_remove(i) catch { std.NotFound { .. } => break }
+                chat.title = move title
+                chat.when = l.stamp.clone()
+                chat.unread = l.unread
+                break
+            }
+        }
+        chat.id = l.id
+        chat.guid = l.guid.clone()
+        chat.status = if l.mine == 0 { "" } else if l.failed != 0 { "Not delivered. Check Messages." } else if l.seen != 0 { "Read" } else if l.delivered != 0 { "Delivered" } else { "" }
+        chat.preview = readable(l.text, l.body, l.files).replace("\n", " ")
+        // Look for newer messages the next time this chat is on screen.
+        chat.loaded = false
+        if l.id == open_id { s.open = s.chats.len(); chat.unread = 0 }
+        s.chats.push(move chat)
+    }
+    s.source = .Mine
+    .Mine
+}
+
+/// Loads the open chat's newest messages, or only those that arrived since last time.
+fn App.read_open_chat(mut s: App) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if s.chats.is_empty() { return }
+    let chat = s.open
+    let .Json(json) = ask(library_path(), messages_sql(s.chats[chat].id, s.chats[chat].newest)) else { return }
+    let lines = std.json.decode<Vec<MessageLine>>(json) catch { std.json.Bad { .. } => return }
+    let first = s.chats[chat].messages.len()
+    for l in lines {
+        let from: From = if l.mine != 0 { .Me } else if l.who.is_empty() { .Them(s.chats[chat].person) } else { .Them(s.person(l.who)) }
+        s.chats[chat].messages.push(Message { from, text: readable(l.text, l.body, l.files) })
+        if l.id > s.chats[chat].newest { s.chats[chat].newest = l.id }
+    }
+    if first > 0 && !lines.is_empty() { s.pulse += 1 }
+    let fits = first > 0
+    for i in first..s.chats[chat].messages.len() {
+        if fits { fits = s.chats[chat].rows.push(estimate(s.chats[chat].messages[i]), false) }
+    }
+    if !fits {
+        s.chats[chat].rows = rows_for(s.chats[chat].messages)
+        s.at_bottom = true
+    }
+    s.chats[chat].loaded = true
+}
+
+const SEND: str = "on run {chatId, body}\ntell application \"Messages\" to send body to chat id chatId\nend run"
+
+/// Asks Messages to send. The text goes in as an argument, never as part of the script, so nothing
+/// typed into a message can run.
+fn send_command(m: Outgoing) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    for a in ["-e", SEND, "--", m.guid.clone(), m.text.clone()] { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+/// What to tell the user when Messages refuses, from AppleScript's error number.
+fn send_trouble(stderr: str) -> str {
+    if stderr.contains("-1743") { "macOS hasn't let this app send through Messages." }
+    else if stderr.contains("-1728") { "Not sent. Messages can't find this chat." }
+    else { "Messages didn't confirm it was sent. Check there before trying again." }
+}

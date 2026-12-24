@@ -1,0 +1,133 @@
+namespace messages
+
+const W: f32 = 980.0
+const H: f32 = 680.0
+
+/// Takes the real row heights from the last layout. True when something moved and needs a redraw.
+fn App.sync(mut s: App, w: ui.Scene<Msg>) -> bool {
+    let .Some(node) = w.slab.v.decl.find(rows_id()) else { return false }
+    let chat = s.open
+    let before = s.chats[chat].rows.offset()
+    let view = ui.engine.units(w.slab.laid.target[node.to_u64()].h)
+    let resized = view != s.chats[chat].rows.view
+    s.chats[chat].rows.view = view
+    let measured = s.chats[chat].rows.measured(w.slab.v.decl, w.slab.laid, node)
+    if s.at_bottom { s.scroll_to_bottom() }
+    resized || measured || s.chats[chat].rows.offset() != before
+}
+
+/// Lays out the frame, and again if real row heights differ from the guesses.
+fn layout(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    let kind = w.step_host_with(s, mut sh, draw)
+    for _pass in 0..4u64 {
+        if kind is .Idle || !s.sync(w) { break }
+        w.invalidate()
+        kind = kind.join(w.step_host_with(s, mut sh, draw))
+    }
+    kind
+}
+
+/// Lays the frame out and shows it once.
+fn frame(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window) needs { ui.WindowHost } {
+    let kind = layout(mut s, mut w, mut sh)
+    if !(kind is .Idle) || sh.has_pending_submit() { let _ = sh.present(mut w, kind, w.wants_frame()) }
+}
+
+/// Checks Messages' files every two seconds, and reads them again only when they changed.
+struct Watch { checked: u64 = 0, seen: i64 = 0 }
+
+fn App.refresh(mut s: App, mut watch: Watch) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if s.source != .Mine || s.chats.is_empty() { return false }
+    let changed = false
+    let now = std.sys.Clock.now()
+    if now - watch.checked > 2_000_000_000 {
+        watch.checked = now
+        let wal = try { std.sys.Fs.stat("${library_path()}-wal")?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        if wal != watch.seen {
+            watch.seen = wal
+            changed = s.read_chats() == .Mine
+            if changed { s.read_open_chat() }
+        }
+    }
+    if !s.chats.is_empty() && !s.chats[s.open].loaded {
+        s.read_open_chat()
+        changed = true
+    }
+    changed
+}
+
+/// Starts sending what `on` queued, and picks up the answer when there is one. Messages can take a
+/// while (it may have to launch, or macOS may be asking for permission), so this never waits.
+fn App.post(mut s: App, move running: Option<std.sys.IoChild>, mut message: Option<Outgoing>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if move running is .Some(child) {
+        if (child.try_wait() catch { std.sys.IoError { .. } => .None }) is .None { return .Some(move child) }
+        let trouble = try {
+            let out = (move child).close()?
+            if out.status is .Code { code: 0 } { "" } else { send_trouble(out.stderr) }
+        } catch { std.sys.IoError { .. } => send_trouble("") }
+        if std.mem.take(mut message) is .Some(m) { s.sent(move m, trouble) }
+        return .None
+    }
+    let .Some(m) = std.mem.take(mut s.outgoing) else { return .None }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(send_command(m), options)?
+        message = .Some(move m)
+        .Some(move child)
+    } catch { std.sys.IoError { .. } => { s.sent(move m, send_trouble("")); .None } }
+}
+
+fn open_settings(page: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, "x-apple.systempreferences:com.apple.preference.security?$page")
+    let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+}
+
+fn run(demo: bool) -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let mode = ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 720.0, min_h_pt: 420.0 }
+    let sh = ui.Window.open(W, H, "Messages", .Dark, mode)
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    sh.core.sidebar_w = SIDEBAR_W
+    let _ = sh.font(ui.FACE_USER, "Luminari", 0)
+    let s = new_app()
+    if !demo {
+        s.contacts = read_contacts()
+        s.source = s.read_chats()
+    }
+    let watch = Watch {}
+    let _ = s.refresh(mut watch)
+    let w = ui.Scene.open<Msg>(1024, W, H)
+    let none = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, none)
+    let text = ui.OutlineText {}
+    frame(mut s, mut w, mut sh)
+    ui.dispatch_with(mut w, mut s, Msg.Open(0), draw, on)
+    let sender: Option<std.sys.IoChild> = .None
+    let message: Option<Outgoing> = .None
+    let open = true
+    while open && !w.quit {
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
+            sh.poll_inputs_with(16, mut into, mut w, mut s, text, draw, on)
+        }
+        if std.mem.take(mut s.open_settings) is .Some(page) { open_settings(page) }
+        let busy = !s.sending.is_empty()
+        sender = s.post(move sender, mut message)
+        if busy && s.sending.is_empty() { watch.checked = 0; w.invalidate() }
+        if s.refresh(mut watch) { w.invalidate() }
+        if open { frame(mut s, mut w, mut sh) }
+    }
+    // Closing the window right after pressing Send shouldn't lose the message.
+    if move sender is .Some(child) {
+        let _ = child.wait_within(5_000_000_000) catch { std.sys.IoError { .. } => .None }
+        match (move child).detach() { .Ok(_) => {}, .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; (move child).abort() } }
+    }
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, ui.WindowHost } {
+        if std.sys.Env.arg(0) is .Some("speed") { speed()?; 0 } else { run(std.sys.Env.arg(0) is .Some("demo")) }
+    }
+}

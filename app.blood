@@ -1,0 +1,130 @@
+namespace messages
+
+enum Msg {
+    Open(u64)
+    Search(str)
+    Draft(str)
+    Send
+    Scroll(f32)
+    Typing(u64)
+    Reply(u64)
+    AskAccess
+    AskSending
+}
+
+/// Made-up chats (by choice, because macOS refused, or because reading failed), or this Mac's own.
+@derive(Copy, Eq) enum Source { Demo, Refused, Unreadable, Mine }
+
+/// A message on its way to Apple's Messages, which does the real sending.
+struct Outgoing { chat: i64, guid: str, text: str }
+
+struct App {
+    source: Source = .Demo
+    people: Vec<Person>
+    contacts: Vec<Contact> = []
+    chats: Vec<Chat>
+    open: u64 = 0
+    search: str = ""
+    /// Keep the newest message in view until the user scrolls up.
+    at_bottom: bool = true
+    /// Goes up with every message, to move the drips.
+    pulse: u64 = 0
+    /// Set here, carried out by the main loop: the settings page to open, and the message to send.
+    open_settings: Option<str> = .None
+    outgoing: Option<Outgoing> = .None
+    /// What's being sent (empty when nothing is), and why the last one failed.
+    sending: str = ""
+    trouble: str = ""
+}
+
+fn new_app() -> App { App { people: demo_people(), chats: seed() } }
+
+fn draft_id() -> ui.Id { ui.key("root").child("main").child("compose").child("box").child("draft") }
+fn rows_id() -> ui.Id { ui.key("root").child("main").child("pane").child("rows") }
+
+fn lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push_char(std.text.lower_char(c)) }
+    out
+}
+
+fn App.matches(s: App, i: u64) -> bool {
+    s.search.is_empty() || lower(s.chats[i].title).contains(lower(s.search))
+}
+
+fn App.scroll_to_bottom(mut s: App) { let _ = s.chats[s.open].rows.scroll_to(std.i64.MAX / 4) }
+
+fn App.append(mut s: App, chat: u64, move m: Message) {
+    let _ = s.chats[chat].rows.push(estimate(m), false)
+    s.chats[chat].messages.push(move m)
+    s.chats[chat].when = "Now"
+    s.pulse += 1
+}
+
+fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Open(i) => {
+            if i < s.chats.len() {
+                s.open = i
+                s.chats[i].unread = 0
+                s.at_bottom = true
+                cmds.focus(draft_id())
+            }
+        }
+        .Search(text) => s.search = move text
+        .Draft(text) => s.chats[s.open].draft = move text
+        .Send => {
+            let chat = s.open
+            let text = s.chats[chat].draft.trim().clone()
+            if text.is_empty() { return move cmds }
+            if s.source == .Mine {
+                // One at a time. The bubble appears once Messages has saved the message.
+                if s.sending.is_empty() && !s.chats[chat].guid.is_empty() {
+                    s.outgoing = .Some(Outgoing { chat: s.chats[chat].id, guid: s.chats[chat].guid.clone(), text: text.clone() })
+                    s.sending = move text
+                    s.trouble = ""
+                    s.chats[chat].draft = ""
+                    s.at_bottom = true
+                }
+            } else {
+                s.chats[chat].draft = ""
+                s.append(chat, Message { from: .Me, text: move text })
+                s.at_bottom = true
+                cmds.after(std.time.millis(600), .Typing(chat))
+                cmds.after(std.time.millis(2200), .Reply(chat))
+            }
+        }
+        .Scroll(dy) => {
+            let _ = s.chats[s.open].rows.scroll_by(dy)
+            s.at_bottom = s.distance_to_bottom() < 2.0
+        }
+        .AskAccess => s.open_settings = .Some("Privacy_AllFiles")
+        .AskSending => s.open_settings = .Some("Privacy_Automation")
+        .Typing(chat) => s.chats[chat].typing = .Some(s.chats[chat].person)
+        .Reply(chat) => {
+            let person = s.chats[chat].person
+            s.chats[chat].typing = .None
+            s.append(chat, Message { from: .Them(person), text: reply_from(person, s.chats[chat].replies) })
+            s.chats[chat].replies += 1
+            if chat != s.open { s.chats[chat].unread += 1 }
+        }
+    }
+    move cmds
+}
+
+fn App.distance_to_bottom(s: App) -> f32 {
+    let rows = s.chats[s.open].rows
+    ui.engine.points(rows.rows.total() - rows.view - rows.offset())
+}
+
+/// Records how sending went. A failed message goes back in its text box and is never retried on its own.
+fn App.sent(mut s: App, move m: Outgoing, trouble: str) {
+    s.sending = ""
+    s.trouble = trouble.clone()
+    if trouble.is_empty() { return }
+    for i in 0..s.chats.len() {
+        if s.chats[i].id == m.chat {
+            s.chats[i].draft = if s.chats[i].draft.is_empty() { m.text.clone() } else { "${m.text} ${s.chats[i].draft}" }
+        }
+    }
+}

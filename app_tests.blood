@@ -1,0 +1,84 @@
+namespace messages
+
+fn after(mut s: App, move msg: Msg) { let _ = on(mut s, move msg, ui.Cmds.new<Msg>()) }
+
+test "sending adds my message, clears the draft, and the reply lands in the same chat" {
+    let s = new_app()
+    after(mut s, .Draft("  hi  "))
+    after(mut s, .Send)
+    let n = s.chats[0].messages.len()
+    assert s.chats[0].messages[n - 1].text == "hi" && s.chats[0].messages[n - 1].from == .Me
+    assert s.chats[0].draft == "" && s.chats[0].rows.len() == n
+    after(mut s, .Open(1))
+    after(mut s, .Reply(0))
+    assert s.chats[0].messages.len() == n + 1 && s.chats[0].unread == 1
+}
+
+test "a blank draft sends nothing" {
+    let s = new_app()
+    after(mut s, .Draft("   "))
+    let n = s.chats[0].messages.len()
+    after(mut s, .Send)
+    assert s.chats[0].messages.len() == n
+}
+
+test "drafts stay with their chat, and opening a chat clears its unread count" {
+    let s = new_app()
+    after(mut s, .Draft("half a thought"))
+    after(mut s, .Open(1))
+    assert s.chats[1].draft == "" && s.chats[1].unread == 0
+    after(mut s, .Open(0))
+    assert s.chats[0].draft == "half a thought"
+}
+
+test "search ignores case" {
+    let s = new_app()
+    after(mut s, .Search("mAy"))
+    assert s.matches(0) && !s.matches(1)
+}
+
+test "the 10,000-message chat only lays out the rows near the screen" {
+    let s = new_app()
+    let load = s.chats.len() - 1
+    after(mut s, .Open(load))
+    s.scroll_to_bottom()
+    let at = s.chats[load].rows.shown()
+    assert at.count == LOAD_TEST_MESSAGES && at.end == LOAD_TEST_MESSAGES && at.end - at.first < 60
+}
+
+/// Draws the app with no window, the way `ui`'s own tests do.
+fn show(s: App, mut w: ui.Scene<Msg>) {
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+}
+
+test "real input works: click a chat, press Enter to send, scroll with the wheel, get the reply" {
+    let s = new_app()
+    let w = ui.Scene.open<Msg>(1024, W, H)
+    show(s, mut w)
+    let mom = ui.key("root").child("side").child("chats").index(2)
+    let .Some(r) = w.rect_of(mom) else { assert false; return }
+    w.input_with(mut s, .Down { x: r.x + 100.0, y: r.y + 20.0 }, draw, on)
+    w.input_with(mut s, .Up { x: r.x + 100.0, y: r.y + 20.0 }, draw, on)
+    assert s.open == 2
+    show(s, mut w)
+
+    after(mut s, .Draft("Pie?"))
+    w.invalidate()
+    show(s, mut w)
+    w.input_with(mut s, .Focus { id: draft_id() }, draw, on)
+    let n = s.chats[2].messages.len()
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert s.chats[2].messages.len() == n + 1 && s.chats[2].messages[n].text == "Pie?"
+    w.input_with(mut s, .Tick { now_ns: 5_000_000_000 }, draw, on)
+    assert s.chats[2].messages.len() == n + 2
+
+    let load = s.chats.len() - 1
+    after(mut s, .Open(load))
+    s.scroll_to_bottom()
+    w.invalidate()
+    show(s, mut w)
+    let from = s.chats[load].rows.offset()
+    w.input_with(mut s, .Wheel { x: 600.0, y: 300.0, dx: 0.0, dy: -200.0 }, draw, on)
+    assert s.chats[load].rows.offset() < from && !s.at_bottom
+}

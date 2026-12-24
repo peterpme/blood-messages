@@ -1,0 +1,303 @@
+/// The pixel painter: a camera flying over the app's window, fog, and blood that runs.
+/// Everything is worked out from the time, so any frame can be drawn on its own.
+namespace messages
+
+fn clamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+/// 0 before `a`, 1 after `b`, smooth in between.
+fn ramp(a: f32, b: f32, t: f32) -> f32 { let u = clamp((t - a) / (b - a), 0.0, 1.0); u * u * (3.0 - 2.0 * u) }
+fn fade(t: f32, rate: f32) -> f32 { if t < 0.0 { 0.0 } else { std.f32.exp(0.0 - t * rate) } }
+
+@overflow(wrap)
+fn hash(x: u32, y: u32, z: u32) -> f32 {
+    let h: u32 = x * 374761393u32 + y * 668265263u32 + z * 2147483647u32
+    h = (h ^ (h >> 13u32)) * 1274126177u32
+    h = h ^ (h >> 16u32)
+    (h & 0xFFFFu32).to_f32() / 65535.0
+}
+
+fn noise(x: f32, y: f32, seed: u32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let u = x - fx
+    let w = y - fy
+    let ix = (fx + 4096.0).to_u32()
+    let iy = (fy + 4096.0).to_u32()
+    let su = u * u * (3.0 - 2.0 * u)
+    let sw = w * w * (3.0 - 2.0 * w)
+    mix(mix(hash(ix, iy, seed), hash(ix + 1, iy, seed), su), mix(hash(ix, iy + 1, seed), hash(ix + 1, iy + 1, seed), su), sw)
+}
+
+/// One run of blood: a column from `y0` down to `y1` with a heavier drop at its end.
+@derive(Copy) struct Drip { x: f32, r: f32, y0: f32, y1: f32 }
+
+/// Where the camera is: the app point at `(sx, sy)` on screen, pixels per point, and its turn.
+@derive(Copy) struct Cam { cx: f32, cy: f32, zoom: f32, yaw: f32 = 0.0, pitch: f32 = 0.0, roll: f32 = 0.0, sx: f32 = 960.0, sy: f32 = 540.0 }
+
+/// Everything one frame shows. Sizes are for a 1920x1080 frame; `Canvas.s` scales them up.
+struct Look {
+    t: f32
+    cam: Option<Cam> = .None
+    /// Colour fringing towards the edges, in pixels.
+    fringe: f32 = 0.0
+    fog: f32 = 1.0
+    light: f32 = 1.0
+    flash: f32 = 0.0
+    /// How far down the sheet of blood has come.
+    sheet: f32 = -400.0
+    drips: Vec<Drip> = []
+    title: f32 = 0.0
+    /// How far in from its edge blood keeps curving: small for lettering, large for a fat blob.
+    bevel: f32 = 11.0
+    /// The lowest point the lettering's own shape reaches.
+    low: f32 = 760.0
+}
+
+struct Plate { w: u64 = 0, h: u64 = 0, px: Vec<u8> = [] }
+
+struct Canvas { w: u64, h: u64, s: f32, grain: f32 = 0.020, px: Vec<u8>, title: Vec<f32> }
+
+fn Plate.at(p: Plate, x: f32, y: f32, c: u64) -> f32 {
+    let fx = clamp(x - 0.5, 0.0, (p.w - 2).to_f32())
+    let fy = clamp(y - 0.5, 0.0, (p.h - 2).to_f32())
+    let ix = fx.to_u64()
+    let iy = fy.to_u64()
+    let u = fx - ix.to_f32()
+    let w = fy - iy.to_f32()
+    let i = (iy * p.w + ix) * 4 + c
+    let j = i + p.w * 4
+    let top = p.px[i].to_f32() * (1.0 - u) + p.px[i + 4].to_f32() * u
+    let low = p.px[j].to_f32() * (1.0 - u) + p.px[j + 4].to_f32() * u
+    (top * (1.0 - w) + low * w) / 255.0
+}
+
+fn smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+    mix(b, a, h) - k * h * (1.0 - h)
+}
+
+fn len2(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+
+fn drip_distance(d: Drip, x: f32, y: f32) -> f32 {
+    let dx = x - d.x
+    let dy = y - clamp(y, d.y0, d.y1)
+    let along = clamp((y - d.y0) / (d.y1 - d.y0 + 1.0), 0.0, 1.0)
+    let stem = len2(dx, dy) - d.r * mix(1.0, 0.62, along)
+    // The drop at the end is a little taller than it is wide.
+    let bead = len2(dx, (y - d.y1) * 0.8) - d.r * 1.45
+    smin(stem, bead, d.r)
+}
+
+/// Distance to the blood at a pixel: below zero is inside it.
+fn blood_distance(c: Canvas, l: Look, near: [u32], x: f32, y: f32) -> f32 {
+    let wave = (noise(x * 0.006, l.t * 0.5, 7) - 0.5) * 70.0
+    let d = y - l.sheet - wave
+    if l.title > 0.0 {
+        let ix = clamp(x * c.s, 0.0, (c.w - 1).to_f32()).to_u64()
+        let iy = clamp(y * c.s, 0.0, (c.h - 1).to_f32()).to_u64()
+        d = std.num.min(d, c.title[iy * c.w + ix])
+    }
+    for i in 0..near.len {
+        let one = l.drips[near[i].to_u64()]
+        d = smin(d, drip_distance(one, x, y), 4.0 + one.r)
+    }
+    d
+}
+
+fn Canvas.paint(mut c: Canvas, l: Look, app: Plate, frame: u32) {
+    // Fog, on a coarse grid.
+    let gw: u64 = 97
+    let gh: u64 = 55
+    let fog: Vec<f32> = Vec.with_capacity(gw * gh)
+    for gy in 0..gh { for gx in 0..gw {
+        let x = gx.to_f32() * 0.055
+        let y = gy.to_f32() * 0.075
+        let a = noise(x + l.t * 0.10, y - l.t * 0.05, 1) * 0.50 + noise(x * 2.3 - l.t * 0.16, y * 2.3, 2) * 0.32 + noise(x * 5.1 + l.t * 0.2, y * 5.1, 3) * 0.18
+        fog.push(a * a)
+    } }
+
+    let cam = l.cam ?? Cam { cx: 0.0, cy: 0.0, zoom: 1.0 }
+    let has_app = l.cam is .Some(_) && app.w > 0
+    let f: f32 = 2100.0
+    let (sa, ca) = (std.f32.sin(cam.yaw), std.f32.cos(cam.yaw))
+    let (sb, cb) = (std.f32.sin(cam.pitch), std.f32.cos(cam.pitch))
+    let (sr, cr) = (std.f32.sin(cam.roll), std.f32.cos(cam.roll))
+    // The window's own right and down directions, turned by roll, then yaw, then pitch.
+    let u = turn(cr, sr, sa, ca, sb, cb)
+    let w = turn(0.0 - sr, cr, sa, ca, sb, cb)
+    let n = (u.1 * w.2 - u.2 * w.1, u.2 * w.0 - u.0 * w.2, u.0 * w.1 - u.1 * w.0)
+    let dist = f / cam.zoom
+    let k = if has_app { app.w.to_f32() / 980.0 } else { 1.0 }
+    let fog_red = l.fog * l.light
+
+    let near: Vec<u32> = []
+    for py in 0..c.h {
+        let y = (py.to_f32() + 0.5) / c.s
+        for px in 0..c.w {
+            let x = (px.to_f32() + 0.5) / c.s
+            let vx = (x - 960.0) / 960.0
+            let vy = (y - 540.0) / 540.0
+            let vig = clamp(1.12 - 0.42 * (vx * vx + vy * vy), 0.0, 1.0)
+
+            let gx = x * 0.05
+            let gy = y * 0.05
+            let ix = gx.to_u64()
+            let iy = gy.to_u64()
+            let fu = gx - ix.to_f32()
+            let fw = gy - iy.to_f32()
+            let g0 = iy * gw + ix
+            let haze = mix(mix(fog[g0], fog[g0 + 1], fu), mix(fog[g0 + gw], fog[g0 + gw + 1], fu), fw)
+            let r = 0.012 + haze * 0.36 * fog_red
+            let g = 0.004 + haze * 0.020 * fog_red
+            let b = 0.008 + haze * 0.040 * fog_red
+
+            if has_app {
+                let dx = (x - cam.sx) / f
+                let dy = (y - cam.sy) / f
+                let s = dist * n.2 / (dx * n.0 + dy * n.1 + n.2)
+                let hx = s * dx
+                let hy = s * dy
+                let hz = s - dist
+                let ax = cam.cx + hx * u.0 + hy * u.1 + hz * u.2
+                let ay = cam.cy + hx * w.0 + hy * w.1 + hz * w.2
+                // Distance to the window's rounded edge, in points.
+                let qx = std.f32.abs(ax - 490.0) - 478.0
+                let qy = std.f32.abs(ay - 340.0) - 328.0
+                let edge = len2(std.num.max(qx, 0.0), std.num.max(qy, 0.0)) + std.num.min(std.num.max(qx, qy), 0.0) - 12.0
+                let per_px = s / f / c.s
+                let inside = clamp(0.5 - edge / per_px, 0.0, 1.0)
+                if edge > 0.0 {
+                    let halo = 0.30 * std.f32.exp(0.0 - edge / 90.0) * l.light
+                    r += halo * 0.55
+                    g += halo * 0.02
+                    b += halo * 0.05
+                }
+                if inside > 0.0 {
+                    let off = l.fringe * per_px * vx * k
+                    let q = 0.25 * per_px * k
+                    let sx = ax * k
+                    let sy = ay * k
+                    let ar = 0.5 * (app.at(sx + off - q, sy - q, 0) + app.at(sx + off + q, sy + q, 0))
+                    let ag = 0.5 * (app.at(sx - q, sy + q, 1) + app.at(sx + q, sy - q, 1))
+                    let ab = 0.5 * (app.at(sx - off - q, sy - q, 2) + app.at(sx - off + q, sy + q, 2))
+                    // The three window buttons, which macOS draws on the real window.
+                    if ax < 90.0 && ay < 52.0 {
+                        for i in 0..3u64 {
+                            let dot = clamp(0.5 - (len2(ax - 24.0 - i.to_f32() * 20.0, ay - 26.0) - 6.0) / per_px, 0.0, 1.0)
+                            ar = mix(ar, 0.62 - 0.17 * i.to_f32(), dot)
+                            ag = mix(ag, 0.05, dot)
+                            ab = mix(ab, 0.09, dot)
+                        }
+                    }
+                    let rim = clamp(1.0 - std.f32.abs(edge + 0.7) / 0.9, 0.0, 1.0) * 0.30
+                    r = mix(r, (ar + rim) * l.light, inside)
+                    g = mix(g, (ag + rim * 0.35) * l.light, inside)
+                    b = mix(b, (ab + rim * 0.40) * l.light, inside)
+                }
+            }
+
+            r = r * vig + l.flash * 0.75
+            g = g * vig + l.flash * 0.03
+            b = b * vig + l.flash * 0.06
+            c.put(px, py, r, g, b, frame)
+        }
+    }
+
+    // Blood goes on top, only around where there is some. Drips are sorted into 32-pixel columns.
+    for col in 0..60u64 {
+        let x0 = col.to_f32() * 32.0
+        near.clear()
+        let bottom = l.sheet + 80.0
+        for i in 0..l.drips.len() {
+            let d = l.drips[i]
+            if d.x > x0 - 70.0 - d.r * 2.0 && d.x < x0 + 102.0 + d.r * 2.0 {
+                near.push(i.to_u32())
+                bottom = std.num.max(bottom, d.y1 + d.r * 3.0 + 60.0)
+            }
+        }
+        if l.title > 0.0 { bottom = std.num.max(bottom, l.low) }
+        if bottom <= 0.0 { continue }
+        let last = std.num.min<u64>((bottom * c.s).to_u64(), c.h)
+        let from = (x0 * c.s).to_u64()
+        let to = std.num.min<u64>(((x0 + 32.0) * c.s).to_u64(), c.w)
+        for py in 0..last { for px in from..to {
+            let x = (px.to_f32() + 0.5) / c.s
+            let y = (py.to_f32() + 0.5) / c.s
+            let d = blood_distance(c, l, near.view_of(), x, y)
+            if d > 46.0 { continue }
+            let cover = clamp(0.5 - d * c.s, 0.0, 1.0)
+            let i = (py * c.w + px) * 4
+            let shade = 1.0 - 0.55 * std.f32.exp(0.0 - std.num.max(d, 0.0) / 11.0)
+            let r = c.px[i].to_f32() / 255.0 * shade
+            let g = c.px[i + 1].to_f32() / 255.0 * shade
+            let b = c.px[i + 2].to_f32() / 255.0 * shade
+            if cover > 0.0 {
+                let gx = blood_distance(c, l, near.view_of(), x + 1.5, y) - blood_distance(c, l, near.view_of(), x - 1.5, y)
+                let gy = blood_distance(c, l, near.view_of(), x, y + 1.5) - blood_distance(c, l, near.view_of(), x, y - 1.5)
+                let slope = clamp(1.0 + d / l.bevel, 0.0, 1.0)
+                // Slow ripples running down wide sheets.
+                let rip = noise(x * 0.012, y * 0.005 - l.t * 1.1, 11) - noise(x * 0.012 + 0.35, y * 0.005 - l.t * 1.1, 11)
+                let steep = std.num.max(len2(gx, gy), 3.0)
+                let nx = gx / steep * slope * 0.92 + rip * 0.9
+                let ny = gy / steep * slope * 0.92 + rip * 0.3
+                let nz = std.f32.sqrt(std.num.max(1.0 - nx * nx - ny * ny, 0.02))
+                let diff = std.num.max(0.0 - nx * 0.42 - ny * 0.58 + nz * 0.70, 0.0)
+                let half = std.num.max(0.0 - nx * 0.24 - ny * 0.34 + nz * 0.91, 0.0)
+                let shine = std.f32.pow(half, 70.0) * (0.25 + 0.75 * slope)
+                let glow = l.light * (1.0 + l.flash) * (1.0 + 0.45 * l.title)
+                r = mix(r, (0.10 + 0.72 * diff + shine * 0.65) * glow, cover)
+                g = mix(g, (0.004 + 0.045 * diff + shine * 0.50) * glow, cover)
+                b = mix(b, (0.012 + 0.085 * diff + shine * 0.50) * glow, cover)
+            }
+            c.put(px, py, r, g, b, frame)
+        } }
+    }
+}
+
+fn turn(x: f32, y: f32, sa: f32, ca: f32, sb: f32, cb: f32) -> (f32, f32, f32) {
+    let z = 0.0 - x * sa
+    (x * ca, y * cb - z * sb, y * sb + z * cb)
+}
+
+/// Writes a pixel with a little film grain, which also keeps dark gradients from banding.
+fn Canvas.put(mut c: Canvas, px: u64, py: u64, r: f32, g: f32, b: f32, frame: u32) {
+    let grain = (hash(px.to_u32(), py.to_u32(), frame) - 0.5) * c.grain
+    let i = (py * c.w + px) * 4
+    c.px[i] = (clamp(r + grain, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+    c.px[i + 1] = (clamp(g + grain, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+    c.px[i + 2] = (clamp(b + grain, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+    c.px[i + 3] = 255
+}
+
+/// Turns lettering on a clear background into "how far is the nearest edge", so blood can run off it.
+fn edges(p: Plate, s: f32) -> Vec<f32> {
+    let far: f32 = 60.0
+    let out: Vec<f32> = Vec.with_capacity(p.w * p.h)
+    for i in 0..p.w * p.h {
+        let v = p.px[i * 4 + 3].to_f32() / 255.0
+        out.push(if v > 0.98 { 0.0 - far } else if v < 0.02 { far } else { 0.5 - v })
+    }
+    let diag: f32 = 1.4142
+    for pass in 0..2u64 {
+        for yy in 1..p.h - 1 { for xx in 1..p.w - 1 {
+            let y = if pass == 0 { yy } else { p.h - 1 - yy }
+            let x = if pass == 0 { xx } else { p.w - 1 - xx }
+            let i = y * p.w + x
+            let up = if pass == 0 { i - p.w } else { i + p.w }
+            let side = if pass == 0 { i - 1 } else { i + 1 }
+            let v = out[i]
+            // Straight edges can go from fully in to fully out, so neither side counts as more than half a pixel away.
+            if v > 0.5 {
+                let near = std.num.min(out[side], out[up])
+                let slant = std.num.min(out[up - 1], out[up + 1])
+                v = std.num.min(v, std.num.min(std.num.max(near, -0.5) + 1.0, std.num.max(slant, -0.5) + diag))
+            } else if v < -0.5 {
+                let near = std.num.max(out[side], out[up])
+                let slant = std.num.max(out[up - 1], out[up + 1])
+                v = std.num.max(v, std.num.max(std.num.min(near, 0.5) - 1.0, std.num.min(slant, 0.5) - diag))
+            }
+            out[i] = v
+        } }
+    }
+    [d / s for d in out]
+}

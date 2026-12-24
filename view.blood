@@ -1,0 +1,273 @@
+namespace messages
+
+const SIDEBAR_W: f32 = 300.0
+const BAR_H: f32 = 52.0
+const COMPOSE_H: f32 = 56.0
+
+// Fresh blood, dried blood, bone.
+const FRESH: u32 = 0xC8102E
+const DEEP: u32 = 0x6E0414
+const PANE: u32 = 0x130508
+const SIDE: u32 = 0x0A0204
+const CLOT: u32 = 0x2C1118
+const BONE: u32 = 0xF6E7DF
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+fn bone(a: f32) -> ui.Color { ui.Color.from_rgb(BONE, a) }
+
+fn ink(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+}
+
+fn draw(s: App, mut v: ui.View<Msg>) {
+    v.row("root", ui.Box { h: .Fill }) { mut v =>
+        draw_sidebar(s, mut v)
+        v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(DEEP)) }) })
+        draw_main(s, mut v)
+    }
+    for i in 0..s.chats.len() {
+        v.key(ui.KeyIn.Char { ch: 49 + i.to_u32() }, ui.Mods { cmd: true }, .Open(i))
+    }
+}
+
+fn avatar(s: App, mut v: ui.View<Msg>, i: u64, size: f32) {
+    let who = s.chats[i].person
+    let group = s.chats[i].group
+    let bg = v.style(ui.Style { corners: .Circle, bg: .Some(rgb(s.people[who].color)) })
+    let st = ink(mut v, size * 0.36, ui.FACE_SEMIBOLD, bone(1.0))
+    v.row("avatar", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: bg }) { mut v =>
+        if group {
+            v.system_symbol("g", "person.2.fill", size, size * 0.4, 1, .Color { color: bone(1.0) })
+        } else if s.people[who].initials.is_empty() {
+            v.system_symbol("p", "person.fill", size, size * 0.45, 1, .Color { color: bone(1.0) })
+        } else { v.text("i", s.people[who].initials, st) }
+    }
+}
+
+fn draw_sidebar(s: App, mut v: ui.View<Msg>) {
+    let search = v.style(ui.Style {
+        radius: 8.0, bg: .Some(rgb(CLOT)), pad: ui.Insets.xy(10.0, 4.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(bone(if s.search.is_empty() { 0.45 } else { 0.95 }))
+    })
+    let side = v.style(ui.Style { bg: .Some(rgb(SIDE)) })
+    let mark = ink(mut v, 19.0, ui.FACE_USER, rgb(FRESH))
+    v.col("side", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, style: side }) { mut v =>
+        // The space on the left is for the window's close, minimize and zoom buttons.
+        v.row("titlebar", ui.Box { h: .Fixed(BAR_H), align: .Center, pad: ui.Insets { left: 92.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            v.text("mark", "Blood Messages", mark)
+        }
+        v.col("find", ui.Box { pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+            v.field("search", "Search", s.search, ui.FieldSpec { h: .Fixed(28.0), style: search }, |move t| .Search(move t))
+        }
+        v.scroll("chats", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 0.0), gap: 2.0 }) { mut v =>
+            for i in 0..s.chats.len() {
+                if s.matches(i) { draw_chat_row(s, i, mut v) }
+            }
+        }
+        draw_source(s, mut v)
+    }
+}
+
+fn draw_source(s: App, mut v: ui.View<Msg>) {
+    let small = ink(mut v, 11.0, ui.FACE_REGULAR, bone(0.5))
+    let link = ink(mut v, 11.0, ui.FACE_SEMIBOLD, rgb(FRESH))
+    v.col("source", ui.Box { gap: 3.0, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+        match s.source {
+            .Demo => v.text("t", "Demo chats", small)
+            .Unreadable => v.text("t", "Demo chats. Couldn't read Messages on this Mac.", small)
+            .Mine => v.text("t", "Your Messages", small)
+            .Refused => {
+                v.text("t", "Demo chats. macOS hasn't given this app access to your messages.", small)
+                v.text("a", "Open Full Disk Access settings", link)
+                v.on_click(.AskAccess)
+            }
+        }
+    }
+}
+
+fn draw_chat_row(s: App, i: u64, mut v: ui.View<Msg>) {
+    let picked = i == s.open
+    let row = v.style(ui.Style {
+        radius: 9.0
+        bg: if picked { .Some(rgb(FRESH)) } else { .None }
+        hover_bg: .Some(if picked { rgb(FRESH) } else { bone(0.06) })
+        pad: ui.Insets { left: 6.0, top: 9.0, right: 10.0, bottom: 9.0 }
+    })
+    let soft = if picked { bone(0.8) } else { bone(0.5) }
+    let name = ink(mut v, 13.0, ui.FACE_SEMIBOLD, bone(0.95))
+    let small = ink(mut v, 11.5, ui.FACE_REGULAR, soft)
+    let preview = ink(mut v, 12.0, ui.FACE_REGULAR, soft)
+    let dot = v.style(ui.Style { corners: .Circle, bg: if s.chats[i].unread > 0 { .Some(rgb(FRESH)) } else { .None } })
+    v.row_ix(i, ui.Box { style: row, gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(.Open(i))
+        v.rect("unread", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
+        avatar(s, mut v, i, 40.0)
+        v.col("body", ui.Box { gap: 2.0 }) { mut v =>
+            v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("name", s.chats[i].title, .Fill, .Fixed(17.0), name)
+                v.text("when", s.chats[i].when, small)
+            }
+            let last = if s.chats[i].typing is .Some(_) { "typing…" } else { s.chats[i].last_text() }
+            v.text_box("last", last, .Fill, .Fixed(16.0), preview)
+        }
+    }
+}
+
+fn draw_main(s: App, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(rgb(PANE)) })
+    v.col("main", ui.Box { h: .Fill, style: bg }) { mut v =>
+        draw_header(s, mut v)
+        v.stack("pane", ui.Box { h: .Fill }) { mut v =>
+            draw_drips(s, mut v)
+            draw_rows(s, mut v)
+        }
+        v.on_input(|move e| match e.kind {
+            .Wheel { dy, .. } => .Send(.Scroll(dy))
+            _ => .Pass
+        })
+        draw_typing(s, mut v)
+        draw_sending(s, mut v)
+        draw_compose(s, mut v)
+    }
+}
+
+fn draw_header(s: App, mut v: ui.View<Msg>) {
+    let title = ink(mut v, 17.0, ui.FACE_USER, bone(0.95))
+    let sub = ink(mut v, 11.0, ui.FACE_REGULAR, bone(0.45))
+    v.row("header", ui.Box { h: .Fixed(BAR_H), gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        avatar(s, mut v, s.open, 30.0)
+        v.col("names", ui.Box { gap: 1.0 }) { mut v =>
+            v.text("title", s.chats[s.open].title, title)
+            v.text("count", if s.source == .Mine && s.chats[s.open].messages.len() >= NEWEST { "Newest ${s.chats[s.open].messages.len()} messages" } else { if s.chats[s.open].messages.len() == 1 { "1 message" } else { "${s.chats[s.open].messages.len()} messages" } }, sub)
+        }
+    }
+    v.rect("rule", ui.Box { h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(rgb(FRESH)) }) })
+}
+
+/// How far each drip hangs, how wide it is, and the extra gap before it.
+/// Every message sent or received moves them.
+const DRIPS: [(f32, f32, f32); 17] = [
+    (26.0, 5.0, 0.0), (70.0, 8.0, 0.0), (14.0, 4.0, 22.0), (40.0, 6.0, 4.0), (118.0, 10.0, 0.0), (52.0, 6.0, 0.0),
+    (12.0, 4.0, 30.0), (30.0, 5.0, 0.0), (86.0, 8.0, 12.0), (20.0, 4.0, 0.0), (10.0, 4.0, 26.0), (150.0, 11.0, 0.0),
+    (64.0, 7.0, 0.0), (18.0, 4.0, 18.0), (44.0, 6.0, 0.0), (96.0, 8.0, 8.0), (24.0, 5.0, 0.0),
+]
+
+/// Declared before the messages, so bubbles sit on top and stay readable.
+fn draw_drips(s: App, mut v: ui.View<Msg>) {
+    v.row("drips", ui.Box { h: .Hug, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        for i in 0..DRIPS.len() {
+            let (long, wide, gap) = DRIPS[i]
+            let reach = long + ((s.pulse * 5 + i * 3) % 7).to_f32() * 5.0
+            let h = v.spring("drip${i}", reach, ui.motion.DRIFT)
+            if i > 0 { v.space() }
+            if gap > 0.0 { v.spacer("gap${i}", .Fixed(gap), .Fixed(1.0)) }
+            draw_drip(i, wide, h, mut v)
+        }
+    }
+}
+
+/// A spread where it leaves the edge, a thin run, and a heavier drop at the end.
+fn draw_drip(i: u64, wide: f32, h: f32, mut v: ui.View<Msg>) {
+    let full = wide * 2.6
+    let drop = wide * 1.5
+    let root = v.style(ui.Style { bg: .Some(rgb(FRESH)), radii: .Some(ui.CornerRadii { tl: 0.0, tr: 0.0, br: full / 2.0, bl: full / 2.0 }) })
+    let run = v.style(ui.Style { gradient: .Some(ui.Gradient { from: rgb(FRESH), to: rgb(DEEP), vertical: true }) })
+    let bead = v.style(ui.Style { corners: .Capsule, gradient: .Some(ui.Gradient { from: rgb(DEEP), to: rgb(FRESH), vertical: true }) })
+    v.stack("d${i}", ui.Box { w: .Fixed(full), h: .Fixed(h + drop) }) { mut v =>
+        v.col("run", ui.Box { align: .Center }) { mut v => v.rect("r", ui.Box { w: .Fixed(wide * 0.7), h: .Fixed(h), style: run }) }
+        v.rect("root", ui.Box { w: .Fixed(full), h: .Fixed(full / 2.0), style: root })
+        v.col("end", ui.Box { align: .Center }) { mut v =>
+            v.spacer("s", .Fixed(1.0), .Fixed(h - drop * 0.5))
+            v.rect("b", ui.Box { w: .Fixed(drop), h: .Fixed(drop * 1.4), style: bead })
+        }
+    }
+}
+
+/// Only the rows on screen (plus a margin) are declared, however long the chat is.
+fn draw_rows(s: App, mut v: ui.View<Msg>) {
+    let at = s.chats[s.open].rows.shown()
+    v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+        for i in at.first..at.end { draw_message(s, i, mut v) }
+    }
+}
+
+fn draw_message(s: App, i: u64, mut v: ui.View<Msg>) {
+    let n = s.chats[s.open].messages.len()
+    let from = s.chats[s.open].messages[i].from
+    let mine = from == .Me
+    let starts = i == 0 || s.chats[s.open].messages[i - 1].from != from
+    let ends = i + 1 == n || s.chats[s.open].messages[i + 1].from != from
+    let tail: f32 = if ends { 5.0 } else { 17.0 }
+    let bubble = v.style(ui.Style {
+        radii: .Some(if mine { ui.CornerRadii { tl: 17.0, tr: 17.0, br: tail, bl: 17.0 } } else { ui.CornerRadii { tl: 17.0, tr: 17.0, br: 17.0, bl: tail } })
+        bg: .Some(rgb(CLOT))
+        gradient: if mine { .Some(ui.Gradient { from: rgb(FRESH), to: rgb(DEEP), vertical: true }) } else { .None }
+        pad: ui.Insets.xy(12.0, 7.0)
+    })
+    let text = ink(mut v, 13.5, ui.FACE_REGULAR, bone(if mine { 1.0 } else { 0.92 }))
+    let small = ink(mut v, 10.5, ui.FACE_REGULAR, bone(0.42))
+    let pad = ui.Insets { left: 16.0, top: if starts { 8.0 } else { 2.0 }, right: 16.0, bottom: if i + 1 == n { 10.0 } else { 0.0 } }
+    v.col_ix(i, ui.Box { pad, gap: 3.0 }) { mut v =>
+        if starts && s.chats[s.open].group && from is .Them(who) {
+            v.row("who", ui.Box { pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.text("n", s.people[who].name, small) }
+        }
+        v.row("line", ui.Box { justify: if mine { .End } else { .Start } }) { mut v =>
+            v.col("bubble", ui.Box { w: .Hug, max_w: 420.0, style: bubble }) { mut v =>
+                v.text("t", s.chats[s.open].messages[i].text, text)
+            }
+        }
+        let status = if s.source == .Mine { s.chats[s.open].status.clone() } else { "Sealed in blood" }
+        if mine && i + 1 == n && !status.is_empty() {
+            v.row("sent", ui.Box { justify: .End }) { mut v => v.text("d", status, small) }
+        }
+    }
+}
+
+fn draw_typing(s: App, mut v: ui.View<Msg>) {
+    if s.chats[s.open].typing is .Some(who) {
+        let st = ink(mut v, 11.5, ui.FACE_REGULAR, bone(0.5))
+        v.row("typing", ui.Box { h: .Fixed(20.0), pad: ui.Insets.xy(28.0, 0.0) }) { mut v =>
+            v.text("t", "${s.people[who].name} is writing in blood…", st)
+        }
+    }
+}
+
+/// The message on its way out, or why it didn't go.
+fn draw_sending(s: App, mut v: ui.View<Msg>) {
+    if s.sending.is_empty() && s.trouble.is_empty() { return }
+    let quiet = ink(mut v, 11.5, ui.FACE_REGULAR, bone(0.5))
+    let loud = ink(mut v, 11.5, ui.FACE_SEMIBOLD, rgb(0xFF5A6E))
+    v.row("sending", ui.Box { h: .Fixed(20.0), gap: 8.0, pad: ui.Insets.xy(28.0, 0.0) }) { mut v =>
+        if !s.sending.is_empty() {
+            v.text_box("t", "Sending: ${s.sending.replace("\n", " ")}", .Fill, .Fixed(16.0), quiet)
+        } else {
+            v.text("t", s.trouble, loud)
+            if s.trouble.contains("macOS") {
+                v.text("a", "Allow it in Settings", quiet)
+                v.on_click(.AskSending)
+            }
+        }
+    }
+}
+
+fn draw_compose(s: App, mut v: ui.View<Msg>) {
+    let ready = !s.chats[s.open].draft.trim().is_empty()
+    let pill = v.style(ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(rgb(DEEP)), pad: ui.Insets { left: 6.0, top: 0.0, right: 4.0, bottom: 0.0 } })
+    let empty = s.chats[s.open].draft.is_empty()
+    let field = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR), pad: ui.Insets.xy(8.0, 4.0), radius: 14.0
+        bg: .Some(rgb(PANE)), color: .Some(bone(if empty { 0.4 } else { 0.95 })), focus_for: v.scope_id().child("compose").child("box")
+    })
+    let send = v.style(ui.Style { corners: .Circle, bg: .Some(if ready { rgb(FRESH) } else { rgb(CLOT) }), color: .Some(bone(1.0)) })
+    let icon = ui.IconSpec { kind: .Symbol, weight: 3u8, pt_size: 12.0, tint: .Color { color: bone(if ready { 1.0 } else { 0.4 }) } }
+    v.row("compose", ui.Box { h: .Fixed(COMPOSE_H), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        v.row("box", ui.Box { h: .Fixed(34.0), align: .Center, gap: 6.0, style: pill }) { mut v =>
+            v.field("draft", "Write in blood…", s.chats[s.open].draft, ui.FieldSpec { h: .Fixed(28.0), style: field }, |move t| .Draft(move t))
+            v.on_key(.Enter, ui.Mods {}, .Send)
+            v.stack("send", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), style: send }) { mut v =>
+                v.on_click(.Send)
+                v.icon("up", "arrow.up", ui.Size { w: 26.0, h: 26.0 }, icon)
+            }
+        }
+    }
+}

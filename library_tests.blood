@@ -1,0 +1,70 @@
+namespace messages
+
+fn hex_of(header: [u8], text: str) -> str {
+    let out = ""
+    std.enc.push_hex_in(mut out, header, header.len(), .Upper)
+    let b: [u8] = text
+    std.enc.push_hex_in(mut out, b, b.len(), .Upper)
+    out
+}
+
+test "text is read out of attributedBody at every length size" {
+    assert body_text(hex_of([1, 148, 132, 1, 43, 5], "hi")) == "hi"
+    assert body_text(hex_of([1, 148, 132, 1, 43, 7], "hi 😀rest")) == "hi 😀"
+    assert body_text(hex_of([1, 148, 132, 1, 43, 0x81, 3, 0], "abcdef")) == "abc"
+    assert body_text(hex_of([1, 148, 132, 1, 43, 0x82, 3, 0, 0, 0], "abcdef")) == "abc"
+}
+
+test "a message the query cut mid-character keeps its whole characters, and junk reads as nothing" {
+    assert body_text(hex_of([1, 148, 132, 1, 43, 0x81, 200, 0, 97, 0xF0, 0x9F], "")) == "a"
+    assert body_text("") == "" && body_text("0102") == "" && body_text("2B81") == ""
+}
+
+test "photos and unknown messages get a label" {
+    assert readable("\u{FFFC}", "", 1) == "📎 Photo or file"
+    assert readable("", "", 0) == "Unsupported message"
+    assert readable(" hi ", "", 0) == "hi"
+}
+
+test "phone numbers match however they are typed" {
+    assert plain_handle("+1 (555) 555-0123") == plain_handle("5555550123")
+    assert plain_handle("Friend@Example.com") == "friend@example.com"
+}
+
+test "sending in a real chat queues it once, for that chat, and never fakes a reply" {
+    let s = new_app()
+    s.source = .Mine
+    s.chats[0].id = 7
+    s.chats[0].guid = "any;-;+15555550123"
+    let n = s.chats[0].messages.len()
+    after(mut s, .Draft(" hello "))
+    let cmds = on(mut s, .Send, ui.Cmds.new<Msg>())
+    assert s.chats[0].messages.len() == n && cmds.is_empty() && s.chats[0].draft == ""
+    let .Some(m) = std.mem.take(mut s.outgoing) else { assert false; return }
+    assert m.chat == 7 && m.guid == "any;-;+15555550123" && m.text == "hello"
+    // A second message waits in its box until the first one is done.
+    after(mut s, .Draft("again"))
+    after(mut s, .Send)
+    assert s.outgoing is .None && s.chats[0].draft == "again"
+    s.sent(move m, "")
+    assert s.sending == "" && s.trouble == "" && s.chats[0].draft == "again"
+}
+
+test "a message that didn't go comes back to the chat it was for" {
+    let s = new_app()
+    s.source = .Mine
+    for i in 0..s.chats.len() { s.chats[i].id = i.to_i64() + 1; s.chats[i].guid = "chat$i" }
+    after(mut s, .Draft("hello"))
+    after(mut s, .Send)
+    after(mut s, .Open(1))
+    let .Some(m) = std.mem.take(mut s.outgoing) else { assert false; return }
+    s.sent(move m, send_trouble("execution error: Not authorized to send Apple events to Messages. (-1743)"))
+    assert s.chats[0].draft == "hello" && s.chats[1].draft == "" && s.outgoing is .None
+    assert s.trouble.contains("macOS")
+}
+
+test "message text is only ever an argument, never part of the script" {
+    let nasty = "\" & (do shell script \"say boo\") & \""
+    let cmd = send_command(Outgoing { chat: 1, guid: "g", text: nasty.clone() })
+    assert cmd.args.len() == 5 && cmd.args[1] == SEND && cmd.args[3] == "g" && cmd.args[4] == nasty
+}

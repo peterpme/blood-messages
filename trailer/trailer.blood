@@ -1,0 +1,437 @@
+/// The Blood Messages trailer. It films the real app: its state, its drawing code, its messages.
+///   trailer app   OUT FROM TO STEP      the app's own frames
+///   trailer film  OUT FROM TO STEP      the finished frames, from those
+///   trailer poster OUT                  the still graphic
+///   trailer icon OUT.png                the app icon
+///   trailer sound OUT.wav               the soundtrack
+namespace messages
+
+const FPS: u64 = 60
+const W: f32 = 980.0
+const H: f32 = 680.0
+
+// When each shot starts, in seconds. The soundtrack lands on the same moments.
+const CHAT: f32 = 4.2
+const CARD: f32 = 14.6
+const SIZE: f32 = 17.6
+const SPEED: f32 = 21.0
+const MEMORY: f32 = 24.8
+const REPLY: f32 = 28.0
+const POUR: f32 = 33.4
+const TITLE: f32 = 35.6
+const END: f32 = 42.0
+
+enum Act { Chat, Size, Speed, Memory, Reply }
+
+fn act(t: f32) -> Option<(Act, f32)> {
+    if t >= CHAT && t < CARD { .Some((.Chat, CHAT)) }
+    else if t >= SIZE && t < SPEED { .Some((.Size, SIZE)) }
+    else if t >= SPEED && t < MEMORY { .Some((.Speed, SPEED)) }
+    else if t >= MEMORY && t < REPLY { .Some((.Memory, MEMORY)) }
+    else if t >= REPLY && t < TITLE { .Some((.Reply, REPLY)) }
+    else { .None }
+}
+
+/// When each line of the opening chat lands, in seconds after the shot starts.
+const LINES: [f32; 7] = [0.7, 1.9, 3.1, 4.6, 6.1, 7.6, 8.9]
+const TYPED: str = "who is this"
+/// When Send is pressed. The reply comes 2.2 seconds later, as in the app.
+const SENT: f32 = 1.9
+
+fn frames(a: f32) -> u64 { (a * FPS.to_f32() + 0.5).to_u64() }
+
+/// What happens in the app `n` frames into a shot.
+fn play(mut s: App, mut w: ui.Scene<Msg>, a: Act, n: u64, held: Vec<Message>) {
+    match a {
+        .Chat => {
+            for i in 0..LINES.len() {
+                if n == frames(LINES[i]) { s.append(0, Message { from: held[i].from, text: held[i].text.clone() }); s.at_bottom = true; w.invalidate() }
+            }
+        }
+        .Speed => {
+            let u = n.to_f32() / frames(MEMORY - SPEED).to_f32()
+            ui.dispatch_with(mut w, mut s, Msg.Scroll(0.0 - 3.0 * std.f32.exp(u * 5.6)), draw, on)
+        }
+        .Reply => {
+            for i in 0..TYPED.len {
+                if n == frames(0.5 + i.to_f32() * 0.1) { ui.dispatch_with(mut w, mut s, Msg.Draft(TYPED[0..i + 1].clone()), draw, on) }
+            }
+            if n == frames(SENT) { ui.dispatch_with(mut w, mut s, Msg.Send, draw, on) }
+        }
+        _ => {}
+    }
+}
+
+fn App.sync(mut s: App, w: ui.Scene<Msg>) -> bool {
+    let .Some(node) = w.slab.v.decl.find(rows_id()) else { return false }
+    let chat = s.open
+    let before = s.chats[chat].rows.offset()
+    s.chats[chat].rows.view = ui.engine.units(w.slab.laid.target[node.to_u64()].h)
+    let measured = s.chats[chat].rows.measured(w.slab.v.decl, w.slab.laid, node)
+    if s.at_bottom { s.scroll_to_bottom() }
+    measured || s.chats[chat].rows.offset() != before
+}
+
+fn stage(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    let kind = w.step_host_with(s, mut sh, draw)
+    for _pass in 0..5u64 {
+        if !s.sync(w) { break }
+        w.invalidate()
+        kind = kind.join(w.step_host_with(s, mut sh, draw))
+    }
+    kind
+}
+
+fn name(dir: str, n: u64) -> str {
+    let digits = "${n + 100000}"
+    "$dir/${digits[1..6]}.png"
+}
+
+/// Films the app for every shot that overlaps `from..to`.
+fn film_app(dir: str, from: u64, to: u64, step: u64) needs { ui.WindowHost } {
+    for start in [CHAT, SIZE, SPEED, MEMORY, REPLY] {
+        let .Some((a, _)) = act(start + 0.01) else { continue }
+        let first = frames(start)
+        let last = first
+        while last < to && act((last.to_f32() + 0.5) / FPS.to_f32()) is .Some((_, at)) && at == start { last += 1 }
+        if last <= from || first >= to { continue }
+        // Close shots need twice the detail.
+        let close = a is .Chat || a is .Reply
+        let sh = ui.Window.open(W, H, "Messages", .Dark, .Headless {})
+        defer sh.close()
+        let _ = sh.font(ui.FACE_USER, "Luminari", 0)
+        if close { let _ = sh.set_ui_scale(2000) }
+        let s = new_app()
+        let held: Vec<Message> = []
+        match a {
+            .Chat => { held = std.mem.replace(mut s.chats[0].messages, []); s.chats[0].rows = rows_for([]) }
+            .Size => { s.open = 1; s.chats[1].unread = 0 }
+            .Speed => s.open = s.chats.len() - 1
+            .Memory => { s.open = 3; s.chats[1].unread = 0 }
+            .Reply => {}
+        }
+        let w = ui.Scene.open<Msg>(1024, W, H)
+        // Let the drips settle before the shot starts.
+        for i in 0..90u64 {
+            w.input_with(mut s, .Tick { now_ns: 1_000_000_000 + i * 16_666_667 }, draw, on)
+            let _ = stage(mut s, mut w, mut sh)
+        }
+        for f in first..last {
+            let n = f - first
+            w.input_with(mut s, .Tick { now_ns: 2_500_000_000 + n * 16_666_667 }, draw, on)
+            play(mut s, mut w, a, n, held)
+            let kind = stage(mut s, mut w, mut sh)
+            if f >= from && f % step == 0 {
+                w.invalidate()
+                kind = kind.join(w.step_host_with(s, mut sh, draw))
+                let _ = sh.present(mut w, kind, false)
+                let _ = sh.screenshot(name(dir, f))
+            }
+        }
+    }
+}
+
+struct Caption { text: str, x: f32, y: f32, size: f32, alpha: f32, face: u8 = ui.FACE_USER, color: u32 = BONE, middle: bool = false }
+
+struct Reel { image: ui.ImageId, w: f32, h: f32, s: f32, captions: Vec<Caption> }
+
+fn draw_reel(r: Reel, mut v: ui.View<Msg>) {
+    v.stack("reel", ui.Box { h: .Fill }) { mut v =>
+        if !r.image.is_none() { v.image("picture", ui.Size { w: r.w, h: r.h }, r.image) }
+        for i in 0..r.captions.len() {
+            let c = r.captions[i]
+            if c.alpha <= 0.004 { continue }
+            let st = ink(mut v, c.size * r.s, c.face, ui.Color.from_rgb(c.color, c.alpha))
+            let pad = ui.Insets { left: if c.middle { 0.0 } else { c.x * r.s }, top: c.y * r.s, right: 0.0, bottom: 0.0 }
+            v.row_ix(i, ui.Box { pad, justify: if c.middle { .Center } else { .Start } }) { mut v => v.text("t", c.text, st) }
+        }
+    }
+}
+
+fn no_msgs(mut _r: Reel, move _m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { move c }
+
+/// Shows for `from..to`, easing in and out.
+fn between(t: f32, from: f32, to: f32) -> f32 { ramp(from, from + 0.35, t) * (1.0 - ramp(to - 0.3, to, t)) }
+
+fn captions(t: f32) -> Vec<Caption> {
+    [
+        Caption { text: "3:07 AM", x: 0.0, y: 470.0, size: 96.0, alpha: if t >= 2.6 { 1.0 - ramp(3.5, 4.1, t) } else { 0.0 }, middle: true }
+        Caption { text: "Some messages", x: 0.0, y: 390.0, size: 104.0, alpha: between(t, CARD + 0.5, SIZE), middle: true }
+        Caption { text: "are written in blood.", x: 0.0, y: 530.0, size: 104.0, alpha: between(t, CARD + 1.3, SIZE), color: 0xD8142F, middle: true }
+        Caption { text: "1.9 MB", x: 120.0, y: 390.0, size: 170.0, alpha: between(t, SIZE + 0.15, SPEED) }
+        Caption { text: "Opens instantly.", x: 130.0, y: 610.0, size: 50.0, alpha: between(t, SIZE + 0.8, SPEED) * 0.85 }
+        Caption { text: "10,000", x: 1290.0, y: 340.0, size: 150.0, alpha: between(t, SPEED + 0.15, MEMORY) }
+        Caption { text: "messages in one chat.", x: 1298.0, y: 530.0, size: 48.0, alpha: between(t, SPEED + 0.5, MEMORY) * 0.85 }
+        Caption { text: "120 fps.", x: 1298.0, y: 604.0, size: 48.0, alpha: between(t, SPEED + 1.4, MEMORY), color: 0xE8203C }
+        Caption { text: "65 MB", x: 120.0, y: 390.0, size: 170.0, alpha: between(t, MEMORY + 0.15, REPLY) }
+        Caption { text: "of memory.", x: 130.0, y: 610.0, size: 50.0, alpha: between(t, MEMORY + 0.8, REPLY) * 0.85 }
+        Caption { text: "Every pixel and every sound, written in Blood.", x: 0.0, y: 850.0, size: 40.0, alpha: ramp(TITLE + 2.2, TITLE + 3.0, t) * (1.0 - ramp(END - 0.9, END - 0.2, t)) * 0.85, middle: true }
+    ]
+}
+
+/// Drips hanging from the top of the frame, longer as `grow` goes from 0 to 1.
+fn fringe_drips(count: u64, seed: u32, from: f32, longest: f32, grow: f32) -> Vec<Drip> {
+    let out: Vec<Drip> = []
+    for i in 0..count {
+        let k = i.to_u32()
+        let pace = hash(k, seed, 5)
+        let long = hash(k, seed, 6)
+        let x = (i.to_f32() + 0.15 + 0.7 * hash(k, seed, 3)) * 1920.0 / count.to_f32()
+        let g = clamp(grow * (0.7 + 0.8 * pace), 0.0, 1.3)
+        out.push(Drip { x, r: 5.0 + 8.0 * hash(k, seed, 4) * hash(k, seed, 9), y0: from - 60.0, y1: from + longest * (0.12 + long * long) * g })
+    }
+    out
+}
+
+/// Runs hanging from the title's letters. `at` holds where each letter's blood lets go.
+fn title_drips(at: Vec<(f32, f32)>, since: f32) -> Vec<Drip> {
+    let out: Vec<Drip> = []
+    for i in 0..at.len() {
+        let k = i.to_u32()
+        let start = 0.25 + 1.5 * hash(k, 41, 1)
+        let long = 40.0 + 230.0 * hash(k, 42, 1) * hash(k, 43, 1)
+        let u = clamp((since - start) / 5.0, 0.0, 1.0)
+        let g = 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u)
+        if u <= 0.0 { continue }
+        let (x, y) = at[i]
+        out.push(Drip { x, r: 3.5 + 4.0 * hash(k, 44, 1), y0: y - 10.0, y1: y - 6.0 + long * g })
+    }
+    out
+}
+
+/// The camera, light and blood at time `t`.
+fn look(t: f32, letters: Vec<(f32, f32)>) -> Look {
+    let l = Look { t }
+    // Every cut lands with a flash and a jolt.
+    let jolt: f32 = 0.0
+    let hits: [f32; 6] = [2.6, CARD, SIZE, SPEED, MEMORY, TITLE]
+    for hit in hits {
+        l.flash += 0.30 * fade(t - hit, 9.0)
+        jolt += fade(t - hit, 6.0)
+    }
+    let sx = 960.0 + jolt * 16.0 * std.f32.sin(t * 71.0)
+    let sy = 540.0 + jolt * 12.0 * std.f32.sin(t * 83.0 + 1.0)
+    if t < CHAT {
+        l.fog = 0.55 * ramp(0.0, 2.0, t)
+        // One drop gathers, lets go, and lands on the cut to the time.
+        let y = 330.0 * ramp(0.2, 2.0, t)
+        let fall = std.num.max(t - 2.05, 0.0)
+        if t < 2.6 {
+            l.drips.push(Drip { x: 960.0, r: 9.0, y0: -80.0, y1: if fall > 0.0 { 330.0 - 260.0 * ramp(0.0, 0.5, fall) } else { y } })
+            if fall > 0.0 { let d = 330.0 + 2600.0 * fall * fall; l.drips.push(Drip { x: 960.0, r: 9.0, y0: d - 26.0, y1: d }) }
+        }
+        l.sheet = -60.0
+    } else if t < CARD {
+        let u = (t - CHAT) / (CARD - CHAT)
+        let e = ramp(0.0, 1.0, u)
+        l.cam = .Some(Cam { cx: mix(560.0, 640.0, e), cy: mix(215.0, 235.0, e), zoom: mix(2.05, 2.72, u), yaw: mix(0.10, -0.04, e), pitch: mix(-0.05, 0.02, e), roll: mix(-0.012, 0.018, u), sx, sy })
+        l.fringe = mix(1.0, 3.2, u)
+        l.light = ramp(0.0, 0.5, t - CHAT) * (0.94 + 0.06 * noise(t * 9.0, 0.0, 3))
+        l.sheet = -60.0
+    } else if t < SIZE {
+        l.fog = 0.8
+        l.sheet = -30.0
+        l.drips = fringe_drips(17, 3, -10.0, 300.0, 0.25 + (t - CARD) * 0.22)
+    } else if t < REPLY {
+        let (start, stop, side): (f32, f32, f32) = if t < SPEED { (SIZE, SPEED, 1.0) } else if t < MEMORY { (SPEED, MEMORY, -1.0) } else { (MEMORY, REPLY, 1.0) }
+        let u = (t - start) / (stop - start)
+        let push = 1.0 - (1.0 - u) * (1.0 - u)
+        l.cam = .Some(Cam { cx: 490.0, cy: 340.0, zoom: mix(1.24, 1.42, push), yaw: side * mix(0.50, 0.30, push), pitch: mix(0.10, 0.03, push), roll: side * mix(-0.03, -0.008, push), sx: sx + side * 385.0, sy })
+        l.fringe = 1.2
+        l.sheet = -30.0
+        l.drips = fringe_drips(15, if t < SPEED { 21 } else if t < MEMORY { 22 } else { 25 }, -10.0, 210.0, 0.35 + u * 0.6)
+    } else if t < TITLE {
+        let u = (t - REPLY) / (POUR - REPLY)
+        let e = ramp(0.0, 1.0, u)
+        l.cam = .Some(Cam { cx: mix(640.0, 470.0, ramp(0.76, 0.98, u)), cy: mix(470.0, 385.0, ramp(0.76, 0.98, u)), zoom: mix(2.35, 2.7, u) + 0.85 * ramp(0.76, 1.0, u), yaw: mix(-0.06, 0.05, e), roll: mix(0.015, -0.02, u), sx, sy })
+        l.fringe = mix(1.0, 4.0, u)
+        l.light = 0.94 + 0.06 * noise(t * 11.0, 0.0, 4)
+        let p = clamp((t - POUR) / (TITLE - 0.35 - POUR), 0.0, 1.0)
+        l.sheet = -90.0 + 1400.0 * p * p * p
+        let run = std.num.max(t - POUR + 0.5, 0.0)
+        for d in fringe_drips(30, 77, 0.0, 1000.0, 1.0) {
+            let y1 = -40.0 + (d.y1 + 220.0) * run * run * 0.42
+            l.drips.push(Drip { r: d.r * 1.35, y1: std.num.max(y1, l.sheet), ..d })
+        }
+        // Full of blood, then the lights go.
+        l.light = l.light * (1.0 - ramp(TITLE - 0.4, TITLE - 0.05, t))
+    } else {
+        let since = t - TITLE
+        l.title = 1.0
+        l.fog = 0.9
+        l.sheet = -30.0
+        l.drips = title_drips(letters, since)
+        for d in fringe_drips(17, 9, -10.0, 170.0, 0.4 + since * 0.08) { l.drips.push(d) }
+        l.light = 1.0 - ramp(END - 0.9, END - 0.1, t)
+    }
+    l
+}
+
+fn load(path: str) -> Plate needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return Plate {} }
+    let p = image.decode(bytes.view_of(), image.Caps.default()) catch { _ => return Plate {} }
+    Plate { w: p.w.to_u64(), h: p.h.to_u64(), px: move p.pixels }
+}
+
+/// Draws one picture through Blood's UI: the painted pixels, then the captions.
+fn shoot(mut sh: ui.Window, mut w: ui.Scene<Msg>, mut r: Reel, path: str) needs { ui.WindowHost } {
+    w.invalidate()
+    let kind = w.step_host_with(r, mut sh, draw_reel)
+    let _ = sh.present(mut w, kind, false)
+    let _ = sh.screenshot(path)
+}
+
+/// The title's lettering as distances, and the points its blood runs from.
+fn lettering(mut sh: ui.Window, dir: str, tag: u64, s: f32, y: f32, size: f32) -> (Vec<f32>, Vec<(f32, f32)>) needs { ui.WindowHost, std.sys.Fs } {
+    let r = Reel { image: ui.ImageId.none(), w: 1920.0 * s, h: 1080.0 * s, s, captions: [Caption { text: "Blood Messages", x: 0.0, y, size, alpha: 1.0, color: 0xFFFFFF, middle: true }] }
+    let w = ui.Scene.open<Msg>(64, r.w, r.h)
+    let path = "$dir/title-$tag.png"
+    shoot(mut sh, mut w, mut r, path)
+    let p = load(path)
+    let at: Vec<(f32, f32)> = []
+    let low: Vec<u64> = []
+    for x in 0..p.w {
+        let y = p.h
+        while y > 0 && p.px[((y - 1) * p.w + x) * 4 + 3] < 200 { y -= 1 }
+        low.push(y)
+    }
+    // A run starts wherever a letter reaches a lowest point, not too close to the last one.
+    let gap = (26.0 * s).to_u64()
+    let reach = (9.0 * s).to_u64()
+    let prev: u64 = 0
+    for x in reach..p.w - reach {
+        if low[x] == 0 || x < prev + gap { continue }
+        let peak = true
+        for i in x - reach..x + reach { if low[i] > low[x] { peak = false } }
+        if peak && low[x - reach / 2] > 0 && low[x + reach / 2] > 0 {
+            at.push((x.to_f32() / s, low[x].to_f32() / s))
+            prev = x
+        }
+    }
+    (edges(p, s), move at)
+}
+
+fn film(dir: str, from: u64, to: u64, step: u64) needs { ui.WindowHost, std.sys.Fs } {
+    let sh = ui.Window.open(1920.0, 1080.0, "Trailer", .Dark, .Headless { scale: .Scale1x })
+    defer sh.close()
+    let _ = sh.font(ui.FACE_USER, "Luminari", 0)
+    let (title, letters) = lettering(mut sh, dir, from, 1.0, 375.0, 225.0)
+    let c = Canvas { w: 1920, h: 1080, s: 1.0, px: [0u8 for _i in 0..1920u64 * 1080 * 4], title: move title }
+    let r = Reel { image: ui.ImageId.none(), w: 1920.0, h: 1080.0, s: 1.0, captions: [] }
+    let w = ui.Scene.open<Msg>(64, 1920.0, 1080.0)
+    for f in from..to {
+        if f % step != 0 { continue }
+        let t = f.to_f32() / FPS.to_f32()
+        let l = look(t, letters)
+        let app = if l.cam is .Some(_) { load(name("$dir/app", f)) } else { Plate {} }
+        c.paint(l, app, f.to_u32())
+        r.image = sh.replace_image(r.image, c.px.view_of(), c.w, c.h)
+        r.captions = captions(t)
+        shoot(mut sh, mut w, mut r, name("$dir/film", f))
+    }
+}
+
+/// The still: the title bleeding onto the app. Drawn at 3200x1800, from one of the trailer's app frames.
+fn poster(dir: str) needs { ui.WindowHost, std.sys.Fs } {
+    let s: f32 = 5.0 / 3.0
+    let sh = ui.Window.open(3200.0, 1800.0, "Poster", .Dark, .Headless { scale: .Scale1x })
+    defer sh.close()
+    let _ = sh.font(ui.FACE_USER, "Luminari", 0)
+    let (title, letters) = lettering(mut sh, dir, 99999, s, 60.0, 225.0)
+    let c = Canvas { w: 3200, h: 1800, s, px: [0u8 for _i in 0..3200u64 * 1800 * 4], title: move title }
+    let l = Look { t: 12.4, title: 1.0, sheet: -30.0, fog: 1.25, fringe: 0.8 }
+    l.cam = .Some(Cam { cx: 490.0, cy: 340.0, zoom: 1.24, pitch: 0.16, sy: 785.0 })
+    l.drips = title_drips(letters, 2.3)
+    for d in fringe_drips(19, 9, -10.0, 150.0, 0.8) { l.drips.push(d) }
+    c.paint(l, load(name("$dir/app", frames(REPLY))), 0)
+    let r = Reel { image: sh.upload_image(c.px.view_of(), c.w, c.h), w: 3200.0, h: 1800.0, s, captions: [
+        Caption { text: "1.9 MB", x: 56.0, y: 480.0, size: 72.0, alpha: 1.0 }
+        Caption { text: "Opens instantly.", x: 60.0, y: 574.0, size: 30.0, alpha: 0.8 }
+        Caption { text: "65 MB", x: 56.0, y: 690.0, size: 72.0, alpha: 1.0 }
+        Caption { text: "of memory.", x: 60.0, y: 784.0, size: 30.0, alpha: 0.8 }
+        Caption { text: "120 fps", x: 1640.0, y: 590.0, size: 72.0, alpha: 1.0 }
+        Caption { text: "with 10,000", x: 1643.0, y: 684.0, size: 30.0, alpha: 0.8 }
+        Caption { text: "messages.", x: 1643.0, y: 726.0, size: 30.0, alpha: 0.8 }
+    ] }
+    let w = ui.Scene.open<Msg>(64, 3200.0, 1800.0)
+    shoot(mut sh, mut w, mut r, "$dir/poster.png")
+}
+
+const ROUND: f32 = 95.0
+
+/// Lets a thin part of the icon curve as fully as the fat bubble does.
+fn plump(d: f32, r: f32) -> f32 { if d < 0.0 { d * ROUND / r } else { d } }
+
+/// How far a point is from the icon's bleeding bubble, with its three "typing" dots cut out.
+fn bubble(x: f32, y: f32) -> f32 {
+    let r = len2((x - 960.0) / 330.0, (y - 450.0) / 262.0)
+    let d = (r - 1.0) * 262.0
+    // The tail is a bent row of shrinking circles at the lower left.
+    let tail: f32 = 999.0
+    for i in 0..200u64 {
+        let u = i.to_f32() / 199.0
+        let size = mix(78.0, 7.0, u)
+        tail = std.num.min(tail, plump(len2(x - (770.0 - 125.0 * u * u - 5.0 * u), y - (600.0 + 128.0 * u)) - size, size))
+    }
+    d = smin(d, tail, 40.0)
+    let runs: [(f32, f32, f32); 6] = [(806.0, 18.0, 800.0), (876.0, 13.0, 762.0), (950.0, 25.0, 925.0), (1032.0, 14.0, 795.0), (1110.0, 21.0, 862.0), (1190.0, 13.0, 722.0)]
+    for (at, size, end) in runs {
+        // Each run starts at the bubble's lower edge and fattens as it leaves it.
+        let edge = 450.0 + 262.0 * std.f32.sqrt(1.0 - (at - 960.0) * (at - 960.0) / 108900.0)
+        let run = drip_distance(Drip { x: at, r: size, y0: edge - 6.0, y1: end }, x, y)
+        let full = size * mix(0.8, 1.45, ramp(end - 60.0, end, y))
+        d = smin(d, plump(run, mix(ROUND, full, ramp(edge - 20.0, edge + 60.0, y))), 30.0)
+    }
+    // Steeper than the rest, so each dot gets its own small rim.
+    for i in 0..3u64 { d = std.num.max(d, (44.0 - len2(x - 960.0 - (i.to_f32() - 1.0) * 146.0, y - 450.0)) * 3.6) }
+    d
+}
+
+/// The icon: a bleeding speech bubble on a dark tile, in the rounded shape and margins macOS uses.
+fn icon(path: str) needs { std.sys.Fs } {
+    let s: f32 = 1.6
+    let (w, h) = (3072u64, 1728u64)
+    let shape: Vec<f32> = Vec.with_capacity(w * h)
+    for y in 0..h { for x in 0..w { shape.push(bubble((x.to_f32() + 0.5) / s, (y.to_f32() + 0.5) / s)) } }
+    let c = Canvas { w, h, s, grain: 0.0, px: [0u8 for _i in 0..w * h * 4], title: move shape }
+    let l = Look { t: 12.4, title: 1.0, fog: 1.5, bevel: ROUND, low: 1080.0 }
+    c.paint(l, Plate {}, 0)
+    // 1024 square, with an 824 tile in the middle.
+    let out: Vec<u8> = Vec.with_capacity(1024 * 1024 * 4)
+    let pic = Plate { w, h, px: move c.px }
+    for y in 0..1024u64 { for x in 0..1024u64 {
+        let u = (x.to_f32() + 0.5 - 512.0) / 412.0
+        let v = (y.to_f32() + 0.5 - 512.0) / 412.0
+        let r = std.f32.pow(std.f32.pow(std.f32.abs(u), 5.0) + std.f32.pow(std.f32.abs(v), 5.0), 0.2)
+        let cover = clamp((1.0 - r) * 412.0 + 0.5, 0.0, 1.0)
+        let rim = clamp(1.0 - std.f32.abs((1.0 - r) * 412.0 - 2.0) / 2.5, 0.0, 1.0) * (0.32 - 0.22 * v)
+        for ch in 0..3u64 {
+            let q = pic.at((960.0 + u * 480.0) * s, (560.0 + v * 480.0) * s, ch)
+            out.push((clamp(q + rim * if ch == 0 { 1.0 } else { 0.45 }, 0.0, 1.0) * 255.0).to_u8())
+        }
+        out.push((cover * 255.0).to_u8())
+    } }
+    let png = image.png_encode(image.Image { w: 1024, h: 1024, pixels: move out }) catch { _ => return }
+    std.sys.Fs.write(path, png) catch { std.sys.IoError { .. } => () }
+}
+
+fn number(i: u64) -> u64 needs { std.sys.Env } {
+    let .Some(a) = std.sys.Env.arg(i) else { return 0 }
+    std.num.parse_u64(a) catch { _ => 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let what = std.sys.Env.arg(0) ?? ""
+        let out = std.sys.Env.arg(1) ?? "out"
+        match what {
+            "app" => film_app("$out/app", number(2), number(3), number(4))
+            "film" => film(out, number(2), number(3), number(4))
+            "poster" => poster(out)
+            "icon" => icon(out)
+            "sound" => if !soundtrack(out) { return 1 }
+            _ => return 2
+        }
+    }
+    0
+}

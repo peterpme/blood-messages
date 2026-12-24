@@ -1,0 +1,149 @@
+namespace messages
+
+/// Who sent a message: me, or a person by index into `App.people`.
+@derive(Copy, Eq) enum From { Me, Them(u64) }
+
+struct Person { name: str, initials: str, color: u32, handle: str = "" }
+
+fn demo_people() -> Vec<Person> {
+    [
+        Person { name: "Maya Chen", initials: "MC", color: 0x9B1B1E },
+        Person { name: "Theo Park", initials: "TP", color: 0x5E1224 },
+        Person { name: "Priya Nair", initials: "PN", color: 0x7C3A2D },
+        Person { name: "Sam Ortiz", initials: "SO", color: 0x40101C },
+        Person { name: "Mom", initials: "M", color: 0xA63A3A },
+        Person { name: "Jules Moreau", initials: "JM", color: 0x6D2932 },
+        Person { name: "10,000 Whispers", initials: "10k", color: 0x3A3032 },
+        Person { name: "Unknown Number", initials: "?", color: 0x1C0A0E },
+    ]
+}
+
+struct Message { from: From, text: str }
+
+struct Chat {
+    title: str
+    person: u64
+    group: bool = false
+    when: str
+    unread: u64 = 0
+    typing: Option<u64> = .None
+    draft: str = ""
+    /// How many times this person has written back to you.
+    replies: u64 = 0
+    messages: Vec<Message>
+    rows: ui.VList
+    /// The rest is for real chats: the database's id, the last message's text, the newest message
+    /// read so far, and whether the messages have been read yet.
+    id: i64 = 0
+    /// The name Messages knows this chat by, which is where a message gets sent.
+    guid: str = ""
+    /// "Delivered", "Read" or "Not delivered", when the last message is mine.
+    status: str = ""
+    preview: str = ""
+    newest: i64 = 0
+    loaded: bool = false
+}
+
+fn Chat.last_text(c: Chat) -> str {
+    if !c.preview.is_empty() || c.messages.is_empty() { c.preview.clone() } else { c.messages[c.messages.len() - 1].text.clone() }
+}
+
+const LOAD_TEST_MESSAGES: u64 = 10_000
+
+const REPLIES: [str; 6] = [
+    "Don't turn around.",
+    "I can hear you typing. You type so much louder than the others.",
+    "Wait, if you're texting me, who is standing in your kitchen?",
+    "That wasn't me.",
+    "It learned your name today.",
+    "You already asked me that yesterday. And the day before. You always ask it right before the lights go out.",
+]
+
+/// What each person writes back, in order. The last line repeats.
+fn reply_from(person: u64, n: u64) -> str {
+    let lines: Vec<str> = match person {
+        0 => ["look up", "that wasn't me. i lost my phone on tuesday", "who have you been talking to"]
+        1 => ["Everyone stay on the couch", "Sam, stop knocking", "Sam is sitting next to me"]
+        2 => ["That photo isn't from the party", "He's not in the photo anymore", "Where is he now"]
+        4 => ["Don't hum it back", "That's not my voice, honey", "I'm still at the store. Who let you in?"]
+        5 => ["They kept your table", "It has always been your table"]
+        7 => ["Closer", "Closer", "You can stop looking now"]
+        _ => return REPLIES[n % 6].clone()
+    }
+    lines[std.num.min<u64>(n, lines.len() - 1)].clone()
+}
+
+/// A guess at a row's height until the real one is laid out.
+fn estimate(m: Message) -> f32 { 36.0 + 18.0 * (m.text.len / 52).to_f32() }
+
+fn rows_for(messages: Vec<Message>) -> ui.VList {
+    let heights: Vec<i64> = [ui.engine.units(estimate(m)) for m in messages]
+    let heads: Vec<bool> = [false for _m in messages]
+    ui.VList.from(messages.len() + 1024, 0, heights, heads, 600.0, 400.0)
+}
+
+fn new_chat(title: str, person: u64, when: str, unread: u64, group: bool, move messages: Vec<Message>) -> Chat {
+    let rows = rows_for(messages)
+    Chat { title: title.clone(), person, group, when: when.clone(), unread, messages: move messages, rows }
+}
+
+fn me(text: str) -> Message { Message { from: .Me, text: text.clone() } }
+fn them(who: u64, text: str) -> Message { Message { from: .Them(who), text: text.clone() } }
+
+fn load_test() -> Vec<Message> {
+    let out: Vec<Message> = Vec.with_capacity(LOAD_TEST_MESSAGES)
+    for i in 0..LOAD_TEST_MESSAGES {
+        let line = REPLIES[(i * 7 + i / 5) % 6]
+        let text = "#${i + 1}  ${line}"
+        out.push(Message { from: if i % 5 < 2 { .Me } else { .Them(6) }, text: move text })
+    }
+    out
+}
+
+fn seed() -> Vec<Chat> {
+    [
+        new_chat("Maya Chen", 0, "3:07 AM", 0, false, [
+            them(0, "are you awake"),
+            me("its 3am whats wrong"),
+            them(0, "don't turn on the light"),
+            them(0, "there's a man standing in your window"),
+            me("maya i live on the 9th floor"),
+            them(0, "i know"),
+            them(0, "he's waving"),
+        ]),
+        new_chat("Lake House", 1, "2:58 AM", 3, true, [
+            them(1, "Ok who keeps walking around upstairs"),
+            them(3, "Not me, I'm on the couch"),
+            them(2, "Also on the couch"),
+            me("I thought it was Theo"),
+            them(1, "Guys"),
+            them(1, "This house doesn't have an upstairs"),
+        ]),
+        new_chat("Mom", 4, "2:41 AM", 1, false, [
+            me("Did you just call me from the kitchen?"),
+            them(4, "I'm at the store, honey. Back in an hour."),
+            me("Then who's humming"),
+            them(4, "Is it the lullaby?"),
+            them(4, "Lock your door."),
+        ]),
+        new_chat("Priya Nair", 2, "Yesterday", 0, false, [
+            me("Did you get the photos from the party?"),
+            them(2, "Yes! So cute. Who's the tall man behind you?"),
+            me("What tall man"),
+            them(2, "He's in all of them"),
+            them(2, "He's closer in the last one"),
+        ]),
+        new_chat("Jules Moreau", 5, "Monday", 0, false, [
+            them(5, "The place on 5th is open again"),
+            me("The one that burned down?"),
+            them(5, "They're seating people now."),
+            them(5, "They already had your name on the list."),
+        ]),
+        new_chat("Unknown Number", 7, "Sunday", 0, false, [
+            them(7, "You left the door open"),
+            me("Wrong number"),
+            them(7, "It's shut now"),
+        ]),
+        new_chat("10,000 Whispers", 6, "Always", 0, false, load_test()),
+    ]
+}

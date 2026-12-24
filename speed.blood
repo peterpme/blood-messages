@@ -1,0 +1,36 @@
+namespace messages
+
+fn ms(ns: u64) -> str { "${ns / 1_000_000}.${ns / 100_000 % 10}${ns / 10_000 % 10} ms" }
+
+fn report(name: str, move ns: Vec<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    ns.sort()
+    let n = ns.len()
+    std.sys.Stdio.write_out("$name: typical ${ms(ns[n / 2])}, slowest 1% over ${ms(ns[n * 99 / 100])}, worst ${ms(ns[n - 1])}  ($n frames)\n")?
+}
+
+/// Handles one message, lays out the result, and returns how long that took.
+fn step(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, move msg: Msg) -> u64 needs { ui.WindowHost, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    ui.dispatch_with(mut w, mut s, move msg, draw, on)
+    let _ = layout(mut s, mut w, mut sh)
+    std.sys.Clock.now() - from
+}
+
+/// Times the app's own work per frame (state, layout, text, draw list) in an off-screen window.
+/// GPU time and the wait for the display are not included.
+fn speed() needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let sh = ui.Window.open(W, H, "Messages", .Dark, .Headless {})
+    defer sh.close()
+    let s = new_app()
+    let w = ui.Scene.open<Msg>(1024, W, H)
+    frame(mut s, mut w, mut sh)
+
+    let load = s.chats.len() - 1
+    let switching: Vec<u64> = [step(mut s, mut w, mut sh, .Open(i % (load + 1))) for i in 0..600u64]
+    let _ = step(mut s, mut w, mut sh, .Open(load))
+    let scrolling: Vec<u64> = [step(mut s, mut w, mut sh, .Scroll(-120.0)) for _i in 0..3000u64]
+    let typing: Vec<u64> = [step(mut s, mut w, mut sh, .Draft("hello there"[0..i % 11 + 1].clone())) for i in 0..600u64]
+    report("switch chats           ", move switching)?
+    report("scroll 10,000 messages ", move scrolling)?
+    report("type a letter          ", move typing)?
+}
