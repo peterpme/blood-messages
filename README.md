@@ -8,9 +8,9 @@ I messed around with [Blood](https://github.com/anomalyco/blood) a bit and rebui
 
 ![Blood Messages](media/poster.jpg)
 
-[![The trailer](media/trailer.webp)](media/trailer.mp4)
+[![The trailer](media/trailer.webp)](https://peterpme.github.io/blood-messages/)
 
-The trailer was made in Blood too: every pixel, every sound. **[Watch it with sound](media/trailer.mp4)**, because it's creepier.
+The trailer was made in Blood too: every pixel, every sound. **[Watch it with sound](https://peterpme.github.io/blood-messages/)**, because it's creepier.
 
 - **<1 MB to download**, 1.9 MB unzipped, and it opens instantly (first frame in about 0.15 s)
 - **65 MB of memory** with the demo chats, about 100 MB with my real ones
