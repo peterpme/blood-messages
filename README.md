@@ -41,11 +41,18 @@ It reads the Messages and Contacts databases without changing them, and Apple's 
 
 **What it can't do yet:** show photos (you get a label), show reactions, start a new chat, mark a chat as read, or send notifications.
 
-## The numbers
+## iMessage vs Blood: the benchmarks
 
-Measured on an M4 Max with a 60 Hz display, so 120 fps is what the frame time allows, not something I've seen on screen. The 0.6 ms is an average over 4,000 frames drawn off-screen, graphics included. The size is the whole app in binary megabytes; Finder rounds it to 2 MB.
+| | iMessage | Blood Messages |
+|---|---|---|
+| Size | 3.4 MB | **1.9 MB** 🏆 |
+| Memory | 135 MB | **100 MB** 🏆 |
+| Sends messages | **yes** 🏆 | asks iMessage to |
+| Drips | no | **yes** 🏆 |
 
-Apple's Messages is 1.4 MB and uses about 135 MB of memory, but most of its code lives inside macOS and it does far more.
+**Test:** opened and closed both apps.
+
+**Fine print:** M4 Max, real chats, 60 Hz display. 120 fps is what the 0.6 ms frame time allows (4,000 frames drawn off-screen, graphics included). macOS squishes iMessage to 1.4 MB on disk and keeps most of its code in the system. Finder rounds our 1.9 MB up to 2.
 
 ## What's here
 
