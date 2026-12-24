@@ -2,7 +2,7 @@
 
 <img src="media/icon.png" width="128" align="right" alt="">
 
-**About half the size of iMessage. Less memory. Bleeds when you text.**
+**Half the size. Half the memory. Drips of blood.**
 
 I messed around with [Blood](https://github.com/anomalyco/blood) a bit and rebuilt the iMessage app out of curiosity. I just wanted to see what happens.
 
