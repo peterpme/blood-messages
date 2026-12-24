@@ -10,7 +10,7 @@ I messed around with [Blood](https://github.com/anomalyco/blood) a bit and rebui
 
 **[Watch the trailer](media/trailer.mp4)**, also made in Blood: every pixel, every sound.
 
-- **1.9 MB**, and it opens instantly (first frame in about 0.15 s)
+- **<1 MB to download**, 1.9 MB unzipped, and it opens instantly (first frame in about 0.15 s)
 - **65 MB of memory** with the demo chats, about 100 MB with my real ones
 - **10,000 messages in one chat at 120 fps**: a frame takes 0.6 ms, and 120 fps allows 8.3
 - It drips when you text
