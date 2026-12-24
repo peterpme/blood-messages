@@ -2,6 +2,8 @@
 
 <img src="media/icon.png" width="128" align="right" alt="">
 
+**About half the size of iMessage. Less memory. Bleeds when you text.**
+
 I messed around with [Blood](https://github.com/anomalyco/blood) a bit and rebuilt the iMessage app out of curiosity. I just wanted to see what happens.
 
 [![Blood Messages](media/poster.jpg)](media/trailer.mp4)
@@ -46,7 +48,7 @@ It reads the Messages and Contacts databases without changing them, and Apple's 
 | | iMessage | Blood Messages |
 |---|---|---|
 | Size | 3.4 MB | **1.9 MB** 🏆 |
-| Memory | 135 MB | **100 MB** 🏆 |
+| Memory | 117 to 135 MB | **about 100 MB** 🏆 |
 | Sends messages | **yes** 🏆 | asks iMessage to |
 | Drips | no | **yes** 🏆 |
 
