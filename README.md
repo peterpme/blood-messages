@@ -17,7 +17,13 @@ I messed around with [Blood](https://github.com/anomalyco/blood) a bit and rebui
 
 ![The app](media/screenshot.png)
 
-## Run it
+## Download
+
+**[Get the app](https://github.com/peterpme/blood-messages/releases/latest)** (Apple silicon, macOS 15 or later). Unzip it and open it.
+
+macOS will refuse the first time, because I didn't pay Apple to vouch for a joke. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. It starts with made-up chats.
+
+## Build it
 
 You need a Mac on macOS 15 or later, Xcode's Command Line Tools and [Blood](https://github.com/anomalyco/blood) (I used v0.0.21).
 
